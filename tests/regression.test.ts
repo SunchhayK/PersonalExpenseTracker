@@ -11,6 +11,7 @@ import {
   parseTdWebhook,
 } from '../src/banks/td/tdParser.js';
 import { TdBankStrategy } from '../src/banks/td/tdStrategy.js';
+import { parseAmountAndOptionalCurrency } from '../src/bot/telegramBot.js';
 import { TrackerStore } from '../src/db/store.js';
 import { FxConverter, UnsupportedCurrencyError, type FxRateFetcher } from '../src/fx/converter.js';
 import { IngestionService, SETTING_SHEET_ID, SETTING_TIMEZONE } from '../src/pipeline/ingestionService.js';
@@ -326,6 +327,23 @@ describe('Pinned regressions', () => {
     expect(ledger.appended[0]?.externalId).toBe('REF2');
 
     store.close();
+  });
+
+  it('parses human budget amounts with commas, $, currency prefixes/suffixes, and k shorthand', () => {
+    expect(parseAmountAndOptionalCurrency('12000')).toEqual({ amount: 12000, currency: undefined });
+    expect(parseAmountAndOptionalCurrency('12,000')).toEqual({ amount: 12000, currency: undefined });
+    expect(parseAmountAndOptionalCurrency('12 000')).toEqual({ amount: 12000, currency: undefined });
+    expect(parseAmountAndOptionalCurrency('$12,000')).toEqual({ amount: 12000, currency: undefined });
+    expect(parseAmountAndOptionalCurrency('$12000 CAD')).toEqual({ amount: 12000, currency: 'CAD' });
+    expect(parseAmountAndOptionalCurrency('CA$12,000.50')).toEqual({ amount: 12000.5, currency: 'CAD' });
+    expect(parseAmountAndOptionalCurrency('US$1,800')).toEqual({ amount: 1800, currency: 'USD' });
+    expect(parseAmountAndOptionalCurrency('12000CAD')).toEqual({ amount: 12000, currency: 'CAD' });
+    expect(parseAmountAndOptionalCurrency('12k CAD')).toEqual({ amount: 12000, currency: 'CAD' });
+    expect(parseAmountAndOptionalCurrency('12.5k')).toEqual({ amount: 12500, currency: undefined });
+    expect(parseAmountAndOptionalCurrency('0')).toBeNull();
+    expect(parseAmountAndOptionalCurrency('-500')).toBeNull();
+    expect(parseAmountAndOptionalCurrency('USD 100 CAD')).toBeNull();
+    expect(parseAmountAndOptionalCurrency('12.345')).toBeNull();
   });
 });
 

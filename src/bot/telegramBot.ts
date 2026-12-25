@@ -102,16 +102,46 @@ type PendingInputPayload =
 
 type PendingInput = (PendingInputPayload & { expiresAt: number }) | null;
 
-function parseAmountAndOptionalCurrency(
+export function parseAmountAndOptionalCurrency(
   raw: string,
 ): { amount: number; currency?: BudgetCurrency } | null {
-  const cleaned = raw.trim().replace(/[$,]/g, ' ');
-  const match = cleaned.match(/^(?:(CAD|USD)\s+)?(\d+(?:\.\d{1,2})?)(?:\s+(CAD|USD))?$/i);
-  if (!match) return null;
-  const amount = Number(match[2]);
-  if (!Number.isFinite(amount) || amount <= 0) return null;
-  const ccyRaw = (match[1] ?? match[3])?.toUpperCase();
-  const currency = ccyRaw === 'USD' || ccyRaw === 'CAD' ? ccyRaw : undefined;
+  let s = raw.trim();
+  if (!s) return null;
+
+  let currency: BudgetCurrency | undefined;
+  const prefixMatch = s.match(/^(CAD|USD|CA\$|US\$)\s*/i);
+  if (prefixMatch) {
+    currency = prefixMatch[1]!.toUpperCase().startsWith('US') ? 'USD' : 'CAD';
+    s = s.slice(prefixMatch[0].length).trim();
+  }
+
+  const suffixMatch = s.match(/\s*(CAD|USD|CA\$|US\$)$/i);
+  if (suffixMatch) {
+    const suffixCcy: BudgetCurrency = suffixMatch[1]!.toUpperCase().startsWith('US') ? 'USD' : 'CAD';
+    if (currency && currency !== suffixCcy) return null;
+    currency = suffixCcy;
+    s = s.slice(0, s.length - suffixMatch[0].length).trim();
+  }
+
+  s = s.replace(/^\$\s*/, '').replace(/\s*\$$/, '').trim();
+
+  let multiplier = 1;
+  if (/k$/i.test(s)) {
+    multiplier = 1000;
+    s = s.slice(0, -1).trim();
+  }
+
+  const numericStr = s
+    .replace(/(\d)[,\s_]+(?=\d{3}(?:\b|[.,\s_]|$))/g, '$1')
+    .replace(/,/g, '');
+  if (!/^\d+(?:\.\d{1,2})?$/.test(numericStr)) {
+    return null;
+  }
+
+  const amount = Math.round(Number(numericStr) * multiplier * 100) / 100;
+  if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000_000) {
+    return null;
+  }
   return { amount, currency };
 }
 
@@ -122,7 +152,9 @@ function parseDateRangeInput(raw: string): { startDate: string; endDate: string 
 }
 
 function parseCustomBillInput(raw: string): { name: string; amount: number } | null {
-  const match = raw.trim().match(/^(.+?)\s+\$?(\d[\d,]*(?:\.\d{1,2})?)\s*(?:CAD|USD)?$/i);
+  const match = raw
+    .trim()
+    .match(/^(.+?)\s+(?:CA\$|US\$|\$)?\s*(\d[\d,]*(?:\.\d{1,2})?)\s*(?:CAD|USD)?$/i);
   if (!match) return null;
   const name = match[1]!.trim();
   const amount = Number(match[2]!.replace(/,/g, ''));
