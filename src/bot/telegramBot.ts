@@ -402,6 +402,7 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
       await ctx.reply('Budget module is not enabled.', { reply_markup: mainMenu });
       return;
     }
+    await deps.ingestion.syncFromSheet().catch(() => null);
     const view = renderBudgetView();
     await ctx.reply(view.text, { reply_markup: view.reply_markup });
   }
@@ -411,20 +412,31 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
     const pullStrategies = deps.factory.listPullStrategies();
     if (pullStrategies.length === 0) {
       const unsyncedBefore = deps.store.getUnsyncedCount();
-      const lines = [
-        'No API pull banks are connected yet.',
-        '- ABA Bank: automatic via iOS 27 Notification Shortcut webhook.',
-        '- TD Canada: tap Link TD to connect via Plaid Free Trial.',
-      ];
+      const lines: string[] = [];
       if (unsyncedBefore > 0) {
         const flush = await deps.ingestion.flushOutbox();
         lines.push(
-          '',
           flush.error
-            ? `Sheets outbox: ${flush.remainingCount} queued (retry failed: ${flush.error})`
-            : `Sheets outbox: flushed ${flush.flushedCount} queued transaction(s).`,
+            ? `- Sheets outbox: ${flush.remainingCount} queued (retry failed: ${flush.error})`
+            : `- Sheets outbox: flushed ${flush.flushedCount} queued transaction(s).`,
         );
       }
+      const mirror = await deps.ingestion.syncFromSheet();
+      if (mirror.error) {
+        lines.push(`- Google Sheet mirror: failed (${mirror.error})`);
+      } else if (!mirror.skipped) {
+        lines.push(
+          mirror.deletedCount > 0 || mirror.updatedCount > 0
+            ? `- Google Sheet mirror: removed ${mirror.deletedCount} deleted row(s), updated ${mirror.updatedCount} edited row(s).`
+            : '- Google Sheet mirror: up to date.',
+        );
+      }
+      lines.push(
+        '',
+        'Bank connections:',
+        '- ABA Bank: automatic via iOS 27 Notification Shortcut webhook.',
+        '- TD Canada: tap Link TD to connect via Plaid Free Trial.',
+      );
       await ctx.reply(lines.join('\n'), { reply_markup: mainMenu });
       return;
     }
@@ -433,6 +445,7 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
       reply_markup: mainMenu,
     });
     const { outcomes, outbox: flush } = await deps.ingestion.syncAllWithOutbox();
+    const mirror = await deps.ingestion.syncFromSheet();
     const lines = outcomes.map((o) => {
       if (!o.ok) {
         return `- ${o.displayName}: ERROR (${o.error})`;
@@ -445,6 +458,13 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
         flush.error
           ? `- Sheets outbox: ${flush.remainingCount} queued (retry failed: ${flush.error})`
           : `- Sheets outbox: flushed ${flush.flushedCount} queued (${flush.remainingCount} remaining)`,
+      );
+    }
+    if (mirror.error) {
+      lines.push(`- Google Sheet mirror: failed (${mirror.error})`);
+    } else if (mirror.deletedCount > 0 || mirror.updatedCount > 0) {
+      lines.push(
+        `- Google Sheet mirror: removed ${mirror.deletedCount} deleted row(s), updated ${mirror.updatedCount} edited row(s)`,
       );
     }
     if (deps.budgetService && outcomes.some((o) => o.ok && (o.summary?.insertedCount ?? 0) > 0)) {
@@ -483,6 +503,7 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
 
   async function handleRecent(ctx: Context): Promise<void> {
     pendingInput = null;
+    await deps.ingestion.syncFromSheet().catch(() => null);
     const view = renderRecentView();
     if (!view) {
       await ctx.reply('No expenses logged yet.', { reply_markup: mainMenu });
@@ -493,6 +514,7 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
 
   async function handleToday(ctx: Context): Promise<void> {
     pendingInput = null;
+    await deps.ingestion.syncFromSheet().catch(() => null);
     const summary = deps.summaryService.buildDailySummary();
     let text = deps.summaryService.formatTelegramMessage(summary);
     if (deps.budgetService) {
@@ -550,6 +572,7 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
 
   async function handleStatus(ctx: Context): Promise<void> {
     pendingInput = null;
+    await deps.ingestion.syncFromSheet().catch(() => null);
     const sheetId = deps.store.getSetting(SETTING_SHEET_ID);
     const sheetTitle = deps.store.getSetting(SETTING_SHEET_TITLE) ?? 'Unknown';
     const tz = deps.summaryService.getActiveTimezone();
@@ -700,6 +723,7 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
       await ctx.reply('Usage: /summary YYYY-MM-DD (or tap Today)', { reply_markup: mainMenu });
       return;
     }
+    await deps.ingestion.syncFromSheet().catch(() => null);
     const summary = deps.summaryService.buildDailySummary(arg || undefined);
     await ctx.reply(deps.summaryService.formatTelegramMessage(summary), {
       reply_markup: mainMenu,
@@ -849,6 +873,7 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
 
     if (action === 'refresh') {
       pendingInput = null;
+      await deps.ingestion.syncFromSheet().catch(() => null);
       const view = renderBudgetView();
       await ctx.answerCallbackQuery({ text: 'Updated' });
       await ctx.editMessageText(view.text, { reply_markup: view.reply_markup }).catch(() => {});

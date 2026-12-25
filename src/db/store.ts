@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import type { SheetTransactionRow } from '../sheets/googleSheets.js';
 import type {
   BankCode,
   EnrichedTransaction,
@@ -486,6 +487,133 @@ export class TrackerStore {
       }
       this.db.exec('COMMIT');
       return updated;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  /**
+   * Reconciles already-synced local SQLite rows (sheet_synced = 1) against the live
+   * Google Sheets Transactions tab. Rows removed from the Sheet are deleted locally,
+   * and edits made in the Sheet are mirrored back to SQLite. Unsynced outbox rows
+   * (sheet_synced = 0) are never deleted.
+   */
+  reconcileWithSheetRows(sheetRows: SheetTransactionRow[]): {
+    deletedCount: number;
+    updatedCount: number;
+  } {
+    const presentByFp = new Map<string, SheetTransactionRow>();
+    for (const row of sheetRows) {
+      if (row.fingerprint) {
+        presentByFp.set(row.fingerprint, row);
+      }
+    }
+
+    let deletedCount = 0;
+    let updatedCount = 0;
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const localSynced = this.db
+        .prepare('SELECT * FROM transactions WHERE sheet_synced = 1')
+        .all() as Array<Record<string, unknown>>;
+
+      const deleteTx = this.db.prepare(
+        'DELETE FROM transactions WHERE fingerprint = ? AND sheet_synced = 1',
+      );
+      const deleteAliases = this.db.prepare(
+        'DELETE FROM reconciled_fingerprints WHERE target_fingerprint = ? OR fingerprint = ?',
+      );
+      const deleteSeeded = this.db.prepare('DELETE FROM sheet_fingerprints WHERE fingerprint = ?');
+      const updateTx = this.db.prepare(
+        `UPDATE transactions
+         SET date = ?,
+             card_label = ?,
+             merchant = ?,
+             category = ?,
+             original_amount = ?,
+             original_currency = ?,
+             amount_usd = ?,
+             amount_cad = ?,
+             direction = ?,
+             notes = ?
+         WHERE fingerprint = ? AND sheet_synced = 1`,
+      );
+
+      for (const rawLocal of localSynced) {
+        const local = this.mapRowToTransaction(rawLocal);
+        const remote = presentByFp.get(local.fingerprint);
+
+        if (!remote) {
+          const res = deleteTx.run(local.fingerprint);
+          if (Number(res.changes) > 0) {
+            deletedCount += 1;
+          }
+          deleteAliases.run(local.fingerprint, local.fingerprint);
+          deleteSeeded.run(local.fingerprint);
+          continue;
+        }
+
+        const nextDate = /^\d{4}-\d{2}-\d{2}$/.test(remote.date) ? remote.date : local.date;
+        const nextCard = remote.cardLabel || local.cardLabel;
+        const nextMerchant = remote.merchant || local.merchant;
+        const nextCategory = remote.category || local.category;
+        const nextOrigAmount =
+          Number.isFinite(remote.originalAmount) && remote.originalAmount > 0
+            ? remote.originalAmount
+            : local.originalAmount;
+        const nextOrigCcy =
+          /^[A-Z]{3}$/.test(remote.originalCurrency)
+            ? remote.originalCurrency
+            : local.originalCurrency;
+        const nextUsd = Number.isFinite(remote.amountUsd) ? remote.amountUsd : local.amountUsd;
+        const nextCad = Number.isFinite(remote.amountCad) ? remote.amountCad : local.amountCad;
+        const nextDirection = remote.direction;
+        const nextNotes = remote.notes ?? null;
+
+        const changed =
+          nextDate !== local.date ||
+          nextCard !== local.cardLabel ||
+          nextMerchant !== local.merchant ||
+          nextCategory !== local.category ||
+          Math.abs(nextOrigAmount - local.originalAmount) > 0.0001 ||
+          nextOrigCcy !== local.originalCurrency ||
+          Math.abs(nextUsd - local.amountUsd) > 0.0001 ||
+          Math.abs(nextCad - local.amountCad) > 0.0001 ||
+          nextDirection !== local.direction ||
+          (nextNotes ?? undefined) !== local.notes;
+
+        if (changed) {
+          updateTx.run(
+            nextDate,
+            nextCard,
+            nextMerchant,
+            nextCategory,
+            nextOrigAmount,
+            nextOrigCcy,
+            nextUsd,
+            nextCad,
+            nextDirection,
+            nextNotes,
+            local.fingerprint,
+          );
+          updatedCount += 1;
+        }
+      }
+
+      // Also prune stale seeded fingerprints removed from the Sheet
+      const seededRows = this.db
+        .prepare('SELECT fingerprint FROM sheet_fingerprints')
+        .all() as Array<{ fingerprint: string }>;
+      for (const seeded of seededRows) {
+        if (!presentByFp.has(seeded.fingerprint)) {
+          deleteSeeded.run(seeded.fingerprint);
+        }
+      }
+
+      this.db.exec('COMMIT');
+      return { deletedCount, updatedCount };
     } catch (err) {
       this.db.exec('ROLLBACK');
       throw err;

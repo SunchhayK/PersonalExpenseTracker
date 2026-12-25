@@ -37,6 +37,13 @@ export interface PullSyncBatchResult {
   outbox: OutboxFlushResult;
 }
 
+export interface SheetMirrorSyncResult {
+  deletedCount: number;
+  updatedCount: number;
+  skipped?: boolean;
+  error?: string;
+}
+
 export class IngestionService {
   private outboxChain: Promise<unknown> = Promise.resolve();
 
@@ -90,6 +97,29 @@ export class IngestionService {
           remainingCount: this.store.getUnsyncedCount(),
           error: message,
         };
+      }
+    });
+  }
+
+  /**
+   * Pulls the current Transactions tab from Google Sheets and mirrors deletions
+   * and manual edits back into SQLite. Serialized behind the outbox lock so it
+   * never races against an in-flight append.
+   */
+  async syncFromSheet(): Promise<SheetMirrorSyncResult> {
+    return this.runWithOutboxLock(async () => {
+      const sheetId = this.getActiveSheetId();
+      if (!sheetId || !this.ledger.readTransactions) {
+        return { deletedCount: 0, updatedCount: 0, skipped: true };
+      }
+
+      try {
+        const rows = await this.ledger.readTransactions(sheetId);
+        const { deletedCount, updatedCount } = this.store.reconcileWithSheetRows(rows);
+        return { deletedCount, updatedCount };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return { deletedCount: 0, updatedCount: 0, error: message };
       }
     });
   }

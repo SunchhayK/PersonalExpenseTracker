@@ -58,9 +58,11 @@ export class TrackerScheduler {
 
     this.dailySummaryJob = new Cron(expression, { timezone }, async () => {
       try {
-        // Pull fresh transactions from API-enabled banks (e.g. TD Plaid) and flush queued outbox rows before daily summary
+        // Pull fresh transactions from API-enabled banks (e.g. TD Plaid), flush queued outbox rows,
+        // and mirror any manual Google Sheet deletions/edits before the daily summary
         const outcomes = await this.ingestion.syncAllPullBanks();
         const outboxFlush = await this.ingestion.flushOutbox();
+        await this.ingestion.syncFromSheet().catch(() => null);
         const failed = outcomes.filter((o) => !o.ok);
 
         const summary = this.summaryService.buildDailySummary();

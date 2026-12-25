@@ -345,6 +345,111 @@ describe('Pinned regressions', () => {
     expect(parseAmountAndOptionalCurrency('USD 100 CAD')).toBeNull();
     expect(parseAmountAndOptionalCurrency('12.345')).toBeNull();
   });
+
+  it('mirrors deleted and edited rows from Google Sheets back to SQLite while preserving unsynced outbox rows', async () => {
+    const store = new TrackerStore(':memory:');
+    store.setSetting(SETTING_SHEET_ID, 'sheet_12345678901234567890');
+
+    const sheetRows: EnrichedTransaction[] = [];
+    const ledger: ExpenseLedger = {
+      serviceAccountEmail: 'bot@example.iam.gserviceaccount.com',
+      async initializeSheet(spreadsheetId) {
+        return {
+          spreadsheetId,
+          title: 'Trip Sheet',
+          url: `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`,
+          existingFingerprints: [],
+        };
+      },
+      async appendTransactions(_id, txs) {
+        sheetRows.push(...txs);
+        return txs.length;
+      },
+      async readTransactions() {
+        return sheetRows.map((tx) => ({
+          fingerprint: tx.fingerprint,
+          date: tx.date,
+          occurredAt: tx.occurredAt,
+          bank: tx.bank,
+          cardLabel: tx.cardLabel,
+          merchant: tx.merchant,
+          category: tx.category,
+          originalAmount: tx.originalAmount,
+          originalCurrency: tx.originalCurrency,
+          amountUsd: tx.amountUsd,
+          amountCad: tx.amountCad,
+          direction: tx.direction,
+          source: tx.source,
+          fxRateDate: tx.fxRateDate,
+          notes: tx.notes,
+        }));
+      },
+    };
+
+    const factory = new BankStrategyFactory([
+      new AbaBankStrategy(),
+      new TdBankStrategy(store, unconfiguredPlaid),
+    ]);
+    const ingestion = new IngestionService(factory, new FxConverter(store, new StubFxFetcher()), store, ledger);
+
+    await ingestion.ingestWebhook('td', {
+      source: 'apple_pay',
+      amount: 10,
+      currency: 'CAD',
+      merchant: 'Test Coffee',
+      receivedAt: '2026-12-25T15:00:00Z',
+    });
+    await ingestion.ingestWebhook('td', {
+      source: 'apple_pay',
+      amount: 25,
+      currency: 'CAD',
+      merchant: 'Real Lunch',
+      receivedAt: '2026-12-25T16:00:00Z',
+    });
+    // Also queue one unsynced outbox row (not yet written to Sheets)
+    store.insertTransaction(
+      {
+        fingerprint: 'unsynced-outbox-row',
+        date: '2026-12-25',
+        occurredAt: '2026-12-25T17:00:00Z',
+        bank: 'aba',
+        cardLabel: 'ABA Visa',
+        merchant: 'Queued Taxi',
+        category: 'Transport',
+        originalAmount: 5,
+        originalCurrency: 'USD',
+        direction: 'expense',
+        amountUsd: 5,
+        amountCad: 7,
+        fxRateDate: '2026-12-25',
+        source: 'push_webhook',
+      },
+      { sheetSynced: false },
+    );
+
+    expect(store.getTotalTransactionCount()).toBe(3);
+
+    // User deletes "Test Coffee" from Google Sheets and edits "Real Lunch" amount to 30 CAD
+    sheetRows.splice(0, 1);
+    sheetRows[0] = {
+      ...sheetRows[0]!,
+      merchant: 'Real Lunch Updated',
+      originalAmount: 30,
+      amountCad: 30,
+      amountUsd: 21.43,
+    };
+
+    const mirror = await ingestion.syncFromSheet();
+    expect(mirror).toEqual({ deletedCount: 1, updatedCount: 1 });
+
+    // Local SQLite reflects deletion + edit, while keeping the unsynced outbox row intact
+    expect(store.getTotalTransactionCount()).toBe(2);
+    const remaining = store.getTransactionsByDate('2026-12-25');
+    expect(remaining.map((r) => r.merchant)).toEqual(['Real Lunch Updated', 'Queued Taxi']);
+    expect(remaining[0]!.amountCad).toBe(30);
+
+    store.close();
+  });
 });
 
 const unconfiguredPlaid: TdPlaidGateway = {

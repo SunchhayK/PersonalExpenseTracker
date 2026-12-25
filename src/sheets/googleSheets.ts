@@ -30,6 +30,24 @@ export interface SheetInitResult {
   existingFingerprints: string[];
 }
 
+export interface SheetTransactionRow {
+  fingerprint: string;
+  date: string;
+  occurredAt: string;
+  bank: string;
+  cardLabel: string;
+  merchant: string;
+  category: string;
+  originalAmount: number;
+  originalCurrency: string;
+  amountUsd: number;
+  amountCad: number;
+  direction: 'expense' | 'refund';
+  source: string;
+  fxRateDate: string;
+  notes?: string;
+}
+
 export interface ExpenseLedger {
   readonly serviceAccountEmail: string | null;
   initializeSheet(spreadsheetId: string): Promise<SheetInitResult>;
@@ -37,6 +55,7 @@ export interface ExpenseLedger {
     spreadsheetId: string,
     transactions: EnrichedTransaction[],
   ): Promise<number>;
+  readTransactions?(spreadsheetId: string): Promise<SheetTransactionRow[]>;
 }
 
 /**
@@ -264,5 +283,64 @@ export class GoogleSheetsLedger implements ExpenseLedger {
     });
 
     return transactions.length;
+  }
+
+  async readTransactions(spreadsheetId: string): Promise<SheetTransactionRow[]> {
+    const res = await this.sheets.spreadsheets.values.get({
+      spreadsheetId,
+      range: `${TRANSACTIONS_SHEET_NAME}!A2:O`,
+      valueRenderOption: 'FORMATTED_VALUE',
+    });
+
+    const parseSheetNum = (raw: unknown): number => {
+      if (typeof raw === 'number') return raw;
+      const cleaned = String(raw ?? '').replace(/[$,\s]/g, '');
+      const num = Number(cleaned);
+      return Number.isFinite(num) ? num : Number.NaN;
+    };
+
+    const cleanCell = (raw: unknown): string => String(raw ?? '').trim().replace(/^'/, '');
+
+    const rows: SheetTransactionRow[] = [];
+    for (const rawRow of res.data.values ?? []) {
+      const fingerprint = cleanCell(rawRow[14]);
+      if (!fingerprint) continue;
+
+      const date = cleanCell(rawRow[0]);
+      const occurredAt = cleanCell(rawRow[1]);
+      const bank = cleanCell(rawRow[2]).toLowerCase();
+      const cardLabel = cleanCell(rawRow[3]);
+      const merchant = cleanCell(rawRow[4]);
+      const category = cleanCell(rawRow[5]);
+      const originalAmount = parseSheetNum(rawRow[6]);
+      const originalCurrency = cleanCell(rawRow[7]).toUpperCase();
+      const amountUsd = parseSheetNum(rawRow[8]);
+      const amountCad = parseSheetNum(rawRow[9]);
+      const directionRaw = cleanCell(rawRow[10]).toLowerCase();
+      const direction: 'expense' | 'refund' = directionRaw === 'refund' ? 'refund' : 'expense';
+      const source = cleanCell(rawRow[11]);
+      const fxRateDate = cleanCell(rawRow[12]);
+      const notes = cleanCell(rawRow[13]) || undefined;
+
+      rows.push({
+        fingerprint,
+        date,
+        occurredAt,
+        bank,
+        cardLabel,
+        merchant,
+        category,
+        originalAmount,
+        originalCurrency,
+        amountUsd,
+        amountCad,
+        direction,
+        source,
+        fxRateDate,
+        notes,
+      });
+    }
+
+    return rows;
   }
 }
