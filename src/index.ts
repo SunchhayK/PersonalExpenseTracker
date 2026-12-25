@@ -97,6 +97,7 @@ async function main(): Promise<void> {
   const httpServer = createAppHttpServer({
     apiAuthToken: config.API_AUTH_TOKEN,
     allowedTelegramUserId: config.TELEGRAM_ALLOWED_USER_ID,
+    publicBaseUrl: config.PUBLIC_BASE_URL,
     factory,
     ingestion,
     store,

@@ -46,6 +46,7 @@ export const MENU_BUTTONS = {
   SETTINGS: 'Settings',
   SET_SHEET: 'Set Sheet',
   LINK_TD: 'Link TD',
+  SHORTCUTS: 'Shortcuts',
   HELP: 'Help',
 } as const;
 
@@ -59,6 +60,7 @@ export const BOT_COMMANDS = [
   { command: 'settings', description: 'Configure timezone, summary time, and sync interval' },
   { command: 'set_sheet', description: 'Connect a Google Sheet by link' },
   { command: 'link_td', description: 'Connect TD Canada via free Plaid link' },
+  { command: 'shortcuts', description: 'Private iPhone Shortcuts setup page' },
   { command: 'summary', description: 'Spending summary for YYYY-MM-DD' },
   { command: 'help', description: 'Setup guide and command list' },
 ] as const;
@@ -77,6 +79,7 @@ export function buildMainMenuKeyboard(): Keyboard {
     .text(MENU_BUTTONS.SET_SHEET)
     .text(MENU_BUTTONS.LINK_TD)
     .row()
+    .text(MENU_BUTTONS.SHORTCUTS)
     .text(MENU_BUTTONS.HELP)
     .resized()
     .persistent();
@@ -477,6 +480,20 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
     await ctx.reply(view.text, { reply_markup: view.reply_markup });
   }
 
+  async function handleShortcuts(ctx: Context): Promise<void> {
+    pendingInput = null;
+    const token = createSignedLinkToken(deps.apiAuthToken, 'shortcuts-setup', 600);
+    const base = deps.publicBaseUrl.replace(/\/$/, '');
+    const setupUrl = `${base}/shortcuts?token=${encodeURIComponent(token)}`;
+    await ctx.reply(
+      [
+        'Open this private iPhone setup page within 10 minutes for 1-tap copy buttons and a live /health tester:',
+        setupUrl,
+      ].join('\n'),
+      { reply_markup: mainMenu },
+    );
+  }
+
   async function handleLinkTd(ctx: Context): Promise<void> {
     pendingInput = null;
     if (!deps.plaid.isConfigured()) {
@@ -566,6 +583,7 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
   bot.command('today', handleToday);
   bot.command('settings', handleSettings);
   bot.command('link_td', handleLinkTd);
+  bot.command('shortcuts', handleShortcuts);
   bot.command('status', handleStatus);
 
   bot.command('set_monthly', async (ctx) => {
@@ -938,6 +956,7 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
   bot.hears(MENU_BUTTONS.STATUS, handleStatus);
   bot.hears(MENU_BUTTONS.SETTINGS, handleSettings);
   bot.hears(MENU_BUTTONS.LINK_TD, handleLinkTd);
+  bot.hears(MENU_BUTTONS.SHORTCUTS, handleShortcuts);
   bot.hears(MENU_BUTTONS.SET_SHEET, handlePromptSheet);
   bot.hears(MENU_BUTTONS.HELP, handleHelp);
 

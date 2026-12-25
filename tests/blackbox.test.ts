@@ -289,5 +289,19 @@ describe('Black-box HTTP server and pipeline contract', () => {
     // Observable output: Plaid sync reconciled Tim Hortons instead of appending a 3rd row
     expect(sheetWrites).toHaveLength(2);
     expect(telegramMessages[telegramMessages.length - 1]).toContain('Initial sync logged 0 transaction(s).');
+
+    // 4. Private /shortcuts mobile setup page requires signed token and never leaks API_AUTH_TOKEN
+    expect((await fetch(`${baseUrl}/shortcuts`)).status).toBe(401);
+    expect((await fetch(`${baseUrl}/shortcuts`, { method: 'POST' })).status).toBe(405);
+    const shortcutsToken = createSignedLinkToken(API_TOKEN, 'shortcuts-setup', 300);
+    const shortcutsRes = await fetch(`${baseUrl}/shortcuts?token=${encodeURIComponent(shortcutsToken)}`);
+    expect(shortcutsRes.status).toBe(200);
+    expect(shortcutsRes.headers.get('x-frame-options')).toBe('DENY');
+    expect(shortcutsRes.headers.get('cache-control')).toBe('no-store');
+    const shortcutsHtml = await shortcutsRes.text();
+    expect(shortcutsHtml).toContain('/api/webhooks/aba');
+    expect(shortcutsHtml).toContain('/api/webhooks/td');
+    expect(shortcutsHtml).toContain('/api/webhooks/batch');
+    expect(shortcutsHtml).not.toContain(API_TOKEN);
   });
 });

@@ -12,6 +12,7 @@ import type { TrackerStore } from '../db/store.js';
 import { UnsupportedCurrencyError } from '../fx/converter.js';
 import { ConfigurationError, type IngestionService } from '../pipeline/ingestionService.js';
 import { formatCurrencyAmount, formatFiat } from '../summary/summaryService.js';
+import { renderShortcutsSetupHtml, SHORTCUTS_PAGE_CSP } from './shortcutsPage.js';
 
 export interface RateLimitConfig {
   webhookPerMinute: number;
@@ -21,6 +22,7 @@ export interface RateLimitConfig {
 export interface HttpServerDeps {
   apiAuthToken: string;
   allowedTelegramUserId: number;
+  publicBaseUrl?: string;
   factory: BankStrategyFactory;
   ingestion: IngestionService;
   store: TrackerStore;
@@ -478,6 +480,38 @@ export function createAppHttpServer(deps: HttpServerDeps): http.Server {
           reconciledCount: summary.reconciledCount,
           queuedOutboxCount: summary.queuedOutboxCount,
         });
+        return;
+      }
+
+      // Private signed iPhone Shortcuts 1-tap copy setup page
+      if (url.pathname === '/shortcuts') {
+        if (req.method !== 'GET') {
+          sendMethodNotAllowed(res, 'GET');
+          return;
+        }
+        if (!enforceRateLimit(req, res, 'plaid')) {
+          return;
+        }
+        const token = url.searchParams.get('token');
+        if (!verifySignedLinkToken(token, deps.apiAuthToken, 'shortcuts-setup')) {
+          sendJson(res, 401, {
+            error: 'Invalid or expired link token. Run /shortcuts in Telegram for a fresh link.',
+          });
+          return;
+        }
+
+        const html = renderShortcutsSetupHtml(
+          deps.publicBaseUrl ?? 'https://expenses.labyrinth.buzz',
+        );
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+          'Content-Security-Policy': SHORTCUTS_PAGE_CSP,
+          'Referrer-Policy': 'no-referrer',
+        });
+        res.end(html);
         return;
       }
 
