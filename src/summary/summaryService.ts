@@ -195,7 +195,9 @@ export class SummaryService {
   buildDailySummary(dateOverride?: string): DailySpendingSummary {
     const timezone = this.getActiveTimezone();
     const date = dateOverride ?? formatDateInTimezone(new Date(), timezone);
-    const transactions = this.store.getTransactionsByDate(date);
+    const allTransactions = this.store.getTransactionsByDate(date);
+    const transactions = allTransactions.filter((tx) => !tx.isExcluded);
+    const excludedCount = allTransactions.length - transactions.length;
 
     let totalUsd = 0;
     let totalCad = 0;
@@ -243,6 +245,7 @@ export class SummaryService {
       date,
       timezone,
       transactionCount: transactions.length,
+      excludedCount,
       totalUsd: round2(totalUsd),
       totalCad: round2(totalCad),
       byBank,
@@ -267,7 +270,11 @@ export class SummaryService {
 
     lines.push(`Total USD: ${formatFiat(summary.totalUsd, 'USD')}`);
     lines.push(`Total CAD: ${formatFiat(summary.totalCad, 'CAD')}`);
-    lines.push(`Transactions: ${summary.transactionCount}`);
+    lines.push(
+      summary.excludedCount && summary.excludedCount > 0
+        ? `Transactions: ${summary.transactionCount} (${summary.excludedCount} ignored)`
+        : `Transactions: ${summary.transactionCount}`,
+    );
 
     const origCurrencies = Object.entries(summary.byOriginalCurrency);
     if (origCurrencies.length > 0) {

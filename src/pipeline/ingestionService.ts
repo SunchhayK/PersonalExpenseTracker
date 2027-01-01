@@ -1,5 +1,7 @@
+import { categorizeMerchant } from '../banks/categorize.js';
 import type { BankStrategyFactory } from '../banks/factory.js';
-import { isValidTimeZone } from '../banks/parsers/normalize.js';
+import { buildTransactionFingerprint } from '../banks/fingerprint.js';
+import { isValidTimeZone, sanitizeCardLabel, sanitizeMerchant, sanitizeOptionalString } from '../banks/parsers/normalize.js';
 import { extractPdfText } from '../banks/parsers/pdf.js';
 import type { BankFetchInput } from '../banks/strategy.js';
 import type { TrackerStore } from '../db/store.js';
@@ -42,6 +44,24 @@ export interface SheetMirrorSyncResult {
   updatedCount: number;
   skipped?: boolean;
   error?: string;
+}
+
+export interface SheetRewriteSyncResult {
+  syncedCount: number;
+  skipped?: boolean;
+  error?: string;
+}
+
+export interface ManualTransactionInput {
+  date: string;
+  bank: BankCode;
+  cardLabel?: string;
+  merchant: string;
+  category?: string;
+  originalAmount: number;
+  originalCurrency: string;
+  direction: 'expense' | 'refund';
+  notes?: string;
 }
 
 export class IngestionService {
@@ -122,6 +142,111 @@ export class IngestionService {
         return { deletedCount: 0, updatedCount: 0, error: message };
       }
     });
+  }
+
+  /**
+   * Rewrites the Google Sheet Transactions tab from SQLite's active (non-excluded) rows.
+   * Used after toggling Count/Ignore, editing, or deleting rows from Telegram or the web dashboard
+   * so Summary tab formulas stay accurate and never shift.
+   */
+  async syncAllToSheet(): Promise<SheetRewriteSyncResult> {
+    return this.runWithOutboxLock(async () => {
+      const sheetId = this.getActiveSheetId();
+      if (!sheetId || !this.ledger.rewriteTransactions) {
+        return { syncedCount: 0, skipped: true };
+      }
+
+      try {
+        const active = this.store.getActiveTransactionsChronological();
+        const syncedCount = await this.ledger.rewriteTransactions(sheetId, active);
+        this.store.markTransactionsSheetSynced(active.map((tx) => tx.fingerprint));
+        return { syncedCount };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return { syncedCount: 0, error: message };
+      }
+    });
+  }
+
+  async addManualTransaction(input: ManualTransactionInput): Promise<{
+    transaction: EnrichedTransaction;
+    status: 'inserted' | 'duplicate';
+    outboxError?: string;
+  }> {
+    const merchant = sanitizeMerchant(input.merchant, '');
+    if (!merchant) {
+      throw new Error('Merchant name is required.');
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(input.date)) {
+      throw new Error('Date must use YYYY-MM-DD format.');
+    }
+    if (!Number.isFinite(input.originalAmount) || input.originalAmount <= 0) {
+      throw new Error('Amount must be a positive number.');
+    }
+
+    const currency = input.originalCurrency.trim().toUpperCase();
+    const direction = input.direction === 'refund' ? 'refund' : 'expense';
+    const bank: BankCode = input.bank === 'td' ? 'td' : 'aba';
+    const cardLabel = sanitizeCardLabel(
+      input.cardLabel,
+      bank === 'td' ? 'TD Visa' : 'ABA Visa',
+    );
+    const category =
+      sanitizeOptionalString(input.category, 60) ?? categorizeMerchant(merchant);
+    const notes = sanitizeOptionalString(input.notes, 500);
+
+    const fingerprint = buildTransactionFingerprint({
+      bank,
+      date: input.date,
+      originalAmount: input.originalAmount,
+      originalCurrency: currency,
+      direction,
+      merchant,
+    });
+
+    if (this.store.hasTransaction(fingerprint, bank)) {
+      const existing = this.store.getTransactionByFingerprint(fingerprint);
+      if (existing) {
+        return { transaction: existing, status: 'duplicate' };
+      }
+    }
+
+    const converted = await this.fx.convertToUsdAndCad(
+      input.originalAmount,
+      currency,
+      input.date,
+      direction,
+    );
+
+    const enriched: EnrichedTransaction = {
+      fingerprint,
+      date: input.date,
+      occurredAt: `${input.date}T12:00:00.000Z`,
+      bank,
+      cardLabel,
+      merchant,
+      category,
+      originalAmount: Math.abs(input.originalAmount),
+      originalCurrency: currency,
+      direction,
+      amountUsd: converted.amountUsd,
+      amountCad: converted.amountCad,
+      fxRateDate: converted.fxRateDate,
+      source: 'manual_web',
+      notes,
+    };
+
+    const outcome = this.store.reconcileOrInsertTransaction(enriched, { sheetSynced: false });
+    if (outcome === 'duplicate') {
+      return { transaction: enriched, status: 'duplicate' };
+    }
+
+    const flush = this.getActiveSheetId() ? await this.flushOutbox() : null;
+    return {
+      transaction: enriched,
+      status: 'inserted',
+      ...(flush?.error ? { outboxError: flush.error } : {}),
+    };
   }
 
   getActiveSheetId(): string | null {

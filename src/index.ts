@@ -2,7 +2,11 @@ import { AbaBankStrategy } from './banks/aba/abaStrategy.js';
 import { BankStrategyFactory } from './banks/factory.js';
 import { PlaidGateway } from './banks/td/plaidClient.js';
 import { TdBankStrategy } from './banks/td/tdStrategy.js';
-import { createTelegramBot, registerBotMenu } from './bot/telegramBot.js';
+import {
+  buildTransactionAlertKeyboard,
+  createTelegramBot,
+  registerBotMenu,
+} from './bot/telegramBot.js';
 import { BudgetService } from './budget/budgetService.js';
 import { loadConfig } from './config.js';
 import { TrackerStore } from './db/store.js';
@@ -16,6 +20,7 @@ import {
 import { extractSpreadsheetId, GoogleSheetsLedger } from './sheets/googleSheets.js';
 import { TrackerScheduler } from './summary/scheduler.js';
 import { SummaryService } from './summary/summaryService.js';
+import type { EnrichedTransaction } from './types/transaction.js';
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -88,8 +93,19 @@ async function main(): Promise<void> {
     getScheduler: () => scheduler,
   });
 
-  const notifyUser = async (text: string): Promise<void> => {
-    await bot.api.sendMessage(config.TELEGRAM_ALLOWED_USER_ID, text);
+  const notifyUser = async (
+    text: string,
+    options?: { transactions?: EnrichedTransaction[] },
+  ): Promise<void> => {
+    const kb =
+      options?.transactions && options.transactions.length > 0
+        ? buildTransactionAlertKeyboard(options.transactions)
+        : undefined;
+    await bot.api.sendMessage(
+      config.TELEGRAM_ALLOWED_USER_ID,
+      text,
+      kb ? { reply_markup: kb } : undefined,
+    );
   };
 
   scheduler = new TrackerScheduler(ingestion, summaryService, notifyUser, budgetService);
@@ -102,6 +118,7 @@ async function main(): Promise<void> {
     ingestion,
     store,
     plaid,
+    summaryService,
     budgetService,
     notifyUser,
   });

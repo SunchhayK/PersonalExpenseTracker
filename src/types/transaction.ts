@@ -5,7 +5,8 @@ export type IngestionSource =
   | 'pdf_statement'
   | 'csv_statement'
   | 'apple_pay_webhook'
-  | 'push_webhook';
+  | 'push_webhook'
+  | 'manual_web';
 
 export type TransactionDirection = 'expense' | 'refund';
 
@@ -42,6 +43,7 @@ export interface EnrichedTransaction extends UniformTransaction {
 export interface StoredTransaction extends EnrichedTransaction {
   sheetSynced: boolean;
   isFixedOverride?: boolean;
+  isExcluded?: boolean;
 }
 
 export interface IngestionSummary {
@@ -66,6 +68,7 @@ export interface DailySpendingSummary {
   date: string;
   timezone: string;
   transactionCount: number;
+  excludedCount?: number;
   totalUsd: number;
   totalCad: number;
   byBank: Record<string, { count: number; usd: number; cad: number }>;

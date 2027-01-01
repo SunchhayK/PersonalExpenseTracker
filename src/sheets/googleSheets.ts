@@ -56,6 +56,10 @@ export interface ExpenseLedger {
     transactions: EnrichedTransaction[],
   ): Promise<number>;
   readTransactions?(spreadsheetId: string): Promise<SheetTransactionRow[]>;
+  rewriteTransactions?(
+    spreadsheetId: string,
+    transactions: EnrichedTransaction[],
+  ): Promise<number>;
 }
 
 /**
@@ -342,5 +346,29 @@ export class GoogleSheetsLedger implements ExpenseLedger {
     }
 
     return rows;
+  }
+
+  async rewriteTransactions(
+    spreadsheetId: string,
+    transactions: EnrichedTransaction[],
+  ): Promise<number> {
+    await this.sheets.spreadsheets.values.clear({
+      spreadsheetId,
+      range: `${TRANSACTIONS_SHEET_NAME}!A2:O`,
+    });
+
+    const values: Array<Array<string | number>> = [
+      [...TRANSACTION_HEADERS],
+      ...transactions.map(transactionToSheetRow),
+    ];
+
+    await this.sheets.spreadsheets.values.update({
+      spreadsheetId,
+      range: `${TRANSACTIONS_SHEET_NAME}!A1:O${values.length}`,
+      valueInputOption: 'USER_ENTERED',
+      requestBody: { values },
+    });
+
+    return transactions.length;
   }
 }

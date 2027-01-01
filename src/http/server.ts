@@ -7,16 +7,36 @@ import {
 } from '../auth/guard.js';
 import type { BankStrategyFactory } from '../banks/factory.js';
 import type { TdPlaidGateway } from '../banks/td/plaidClient.js';
-import type { BudgetService } from '../budget/budgetService.js';
+import { formatSingleTransactionAlert } from '../bot/telegramBot.js';
+import { BudgetService } from '../budget/budgetService.js';
 import type { TrackerStore } from '../db/store.js';
 import { UnsupportedCurrencyError } from '../fx/converter.js';
-import { ConfigurationError, type IngestionService } from '../pipeline/ingestionService.js';
-import { formatCurrencyAmount, formatFiat } from '../summary/summaryService.js';
+import {
+  ConfigurationError,
+  SETTING_SHEET_ID,
+  SETTING_SHEET_TITLE,
+  type IngestionService,
+} from '../pipeline/ingestionService.js';
+import {
+  formatCurrencyAmount,
+  formatDateInTimezone,
+  formatFiat,
+  isValidCalendarDate,
+  SummaryService,
+} from '../summary/summaryService.js';
+import type { BankCode, EnrichedTransaction } from '../types/transaction.js';
+import { DASHBOARD_PAGE_CSP, renderDashboardHtml } from './dashboardPage.js';
 import { renderShortcutsSetupHtml, SHORTCUTS_PAGE_CSP } from './shortcutsPage.js';
+
+export type NotifyUserFn = (
+  text: string,
+  options?: { transactions?: EnrichedTransaction[] },
+) => Promise<void>;
 
 export interface RateLimitConfig {
   webhookPerMinute: number;
   plaidPerMinute: number;
+  dashboardPerMinute?: number;
 }
 
 export interface HttpServerDeps {
@@ -27,8 +47,9 @@ export interface HttpServerDeps {
   ingestion: IngestionService;
   store: TrackerStore;
   plaid: TdPlaidGateway;
+  summaryService?: SummaryService;
   budgetService?: BudgetService;
-  notifyUser?: (text: string) => Promise<void>;
+  notifyUser?: NotifyUserFn;
   rateLimit?: RateLimitConfig | false;
 }
 
@@ -37,6 +58,7 @@ export const MAX_BATCH_EVENTS = 200;
 const DEFAULT_RATE_LIMIT: RateLimitConfig = {
   webhookPerMinute: 60,
   plaidPerMinute: 15,
+  dashboardPerMinute: 120,
 };
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const PLAID_LINK_CSP =
@@ -225,11 +247,15 @@ export function createAppHttpServer(deps: HttpServerDeps): http.Server {
   const enforceRateLimit = (
     req: IncomingMessage,
     res: ServerResponse,
-    bucket: 'webhook' | 'plaid',
+    bucket: 'webhook' | 'plaid' | 'dashboard',
   ): boolean => {
     if (!rateLimiter || !rateLimitConfig) return true;
     const limit =
-      bucket === 'webhook' ? rateLimitConfig.webhookPerMinute : rateLimitConfig.plaidPerMinute;
+      bucket === 'webhook'
+        ? rateLimitConfig.webhookPerMinute
+        : bucket === 'dashboard'
+          ? (rateLimitConfig.dashboardPerMinute ?? 120)
+          : rateLimitConfig.plaidPerMinute;
     const ip = req.socket.remoteAddress ?? 'unknown';
     const check = rateLimiter.check(`${bucket}:${ip}`, limit);
     if (!check.allowed) {
@@ -243,6 +269,23 @@ export function createAppHttpServer(deps: HttpServerDeps): http.Server {
     }
     return true;
   };
+
+  const verifyDashboardAuth = (req: IncomingMessage): boolean => {
+    if (verifyApiToken(req.headers, deps.apiAuthToken)) return true;
+    const dashHeader = Array.isArray(req.headers['x-dashboard-token'])
+      ? req.headers['x-dashboard-token'][0]
+      : req.headers['x-dashboard-token'];
+    if (dashHeader && verifySignedLinkToken(dashHeader.trim(), deps.apiAuthToken, 'dashboard')) {
+      return true;
+    }
+    return false;
+  };
+
+  const resolveSummaryService = (): SummaryService =>
+    deps.summaryService ?? new SummaryService(deps.store);
+
+  const resolveBudgetService = (): BudgetService =>
+    deps.budgetService ?? new BudgetService(deps.store, resolveSummaryService());
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -319,7 +362,7 @@ export function createAppHttpServer(deps: HttpServerDeps): http.Server {
         let totalReconciled = 0;
         let succeededEvents = 0;
         let failedEvents = 0;
-        const insertedEntries: Array<{ text: string; fingerprints: string[] }> = [];
+        const insertedEntries: Array<{ text: string; fingerprints: string[]; tx: EnrichedTransaction }> = [];
         const results: BatchEventResult[] = [];
         const resultFingerprints: string[][] = [];
 
@@ -374,6 +417,7 @@ export function createAppHttpServer(deps: HttpServerDeps): http.Server {
               insertedEntries.push({
                 text: `Logged [${tx.bank.toUpperCase()}] ${tx.merchant}: ${sign}${formatCurrencyAmount(Math.abs(tx.originalAmount), tx.originalCurrency)} (${formatFiat(tx.amountUsd, 'USD')} / ${formatFiat(tx.amountCad, 'CAD')})`,
                 fingerprints: [tx.fingerprint],
+                tx,
               });
             }
           } catch (eventErr) {
@@ -406,16 +450,31 @@ export function createAppHttpServer(deps: HttpServerDeps): http.Server {
         }
 
         if (insertedEntries.length > 0 && deps.notifyUser) {
-          const insertedLines = insertedEntries.map((item) => {
-            const isQueued =
-              Boolean(flush?.error) && deps.store.countUnsyncedByFingerprints(item.fingerprints) > 0;
-            return isQueued ? `${item.text} [queued]` : item.text;
-          });
           const budgetAlerts = deps.budgetService ? deps.budgetService.checkThresholdAlerts() : [];
-          if (budgetAlerts.length > 0) {
-            insertedLines.push('', ...budgetAlerts);
+          if (insertedEntries.length === 1) {
+            const single = insertedEntries[0]!;
+            const isQueued =
+              Boolean(flush?.error) && deps.store.countUnsyncedByFingerprints(single.fingerprints) > 0;
+            const text = formatSingleTransactionAlert(single.tx, {
+              queued: isQueued,
+              budgetAlerts,
+            });
+            await deps.notifyUser(text, { transactions: [single.tx] }).catch(() => {});
+          } else {
+            const insertedLines = insertedEntries.map((item, idx) => {
+              const isQueued =
+                Boolean(flush?.error) && deps.store.countUnsyncedByFingerprints(item.fingerprints) > 0;
+              return `${idx + 1}. ${item.text}${isQueued ? ' [queued]' : ''}`;
+            });
+            if (budgetAlerts.length > 0) {
+              insertedLines.push('', ...budgetAlerts);
+            }
+            await deps
+              .notifyUser(insertedLines.join('\n'), {
+                transactions: insertedEntries.map((item) => item.tx),
+              })
+              .catch(() => {});
           }
-          await deps.notifyUser(insertedLines.join('\n')).catch(() => {});
         }
 
         sendJson(res, 200, {
@@ -458,16 +517,28 @@ export function createAppHttpServer(deps: HttpServerDeps): http.Server {
         const summary = await deps.ingestion.ingestWebhook(bankParam, body);
 
         if (summary.insertedTransactions.length > 0 && deps.notifyUser) {
-          const queuedNote = summary.queuedOutboxCount > 0 ? ' [queued]' : '';
-          const lines = summary.insertedTransactions.map((tx) => {
-            const sign = tx.direction === 'refund' ? '-' : '';
-            return `Logged [${tx.bank.toUpperCase()}] ${tx.merchant}: ${sign}${formatCurrencyAmount(Math.abs(tx.originalAmount), tx.originalCurrency)} (${formatFiat(tx.amountUsd, 'USD')} / ${formatFiat(tx.amountCad, 'CAD')})${queuedNote}`;
-          });
           const budgetAlerts = deps.budgetService ? deps.budgetService.checkThresholdAlerts() : [];
-          if (budgetAlerts.length > 0) {
-            lines.push('', ...budgetAlerts);
+          if (summary.insertedTransactions.length === 1) {
+            const text = formatSingleTransactionAlert(summary.insertedTransactions[0]!, {
+              queued: summary.queuedOutboxCount > 0,
+              budgetAlerts,
+            });
+            await deps
+              .notifyUser(text, { transactions: summary.insertedTransactions })
+              .catch(() => {});
+          } else {
+            const queuedNote = summary.queuedOutboxCount > 0 ? ' [queued]' : '';
+            const lines = summary.insertedTransactions.map((tx, idx) => {
+              const sign = tx.direction === 'refund' ? '-' : '';
+              return `${idx + 1}. Logged [${tx.bank.toUpperCase()}] ${tx.merchant}: ${sign}${formatCurrencyAmount(Math.abs(tx.originalAmount), tx.originalCurrency)} (${formatFiat(tx.amountUsd, 'USD')} / ${formatFiat(tx.amountCad, 'CAD')})${queuedNote}`;
+            });
+            if (budgetAlerts.length > 0) {
+              lines.push('', ...budgetAlerts);
+            }
+            await deps
+              .notifyUser(lines.join('\n'), { transactions: summary.insertedTransactions })
+              .catch(() => {});
           }
-          await deps.notifyUser(lines.join('\n')).catch(() => {});
         }
 
         sendJson(res, 200, {
@@ -480,6 +551,311 @@ export function createAppHttpServer(deps: HttpServerDeps): http.Server {
           reconciledCount: summary.reconciledCount,
           queuedOutboxCount: summary.queuedOutboxCount,
         });
+        return;
+      }
+
+      // Live interactive Expense & Budget Dashboard webpage
+      if (url.pathname === '/' || url.pathname === '/dashboard') {
+        if (req.method !== 'GET') {
+          sendMethodNotAllowed(res, 'GET');
+          return;
+        }
+        if (!enforceRateLimit(req, res, 'dashboard')) {
+          return;
+        }
+        const queryToken = url.searchParams.get('token');
+        const hasValidSigned = Boolean(
+          queryToken && verifySignedLinkToken(queryToken, deps.apiAuthToken, 'dashboard'),
+        );
+        const html = renderDashboardHtml({
+          initialSignedToken: hasValidSigned ? queryToken : null,
+          tokenInvalid: Boolean(queryToken && !hasValidSigned),
+        });
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+          'Content-Security-Policy': DASHBOARD_PAGE_CSP,
+          'Referrer-Policy': 'no-referrer',
+        });
+        res.end(html);
+        return;
+      }
+
+      // Dashboard REST API (authenticated via Bearer API token or signed Telegram dashboard token)
+      if (url.pathname === '/api/dashboard/state') {
+        if (req.method !== 'GET') {
+          sendMethodNotAllowed(res, 'GET');
+          return;
+        }
+        if (!enforceRateLimit(req, res, 'dashboard')) {
+          return;
+        }
+        if (!verifyDashboardAuth(req)) {
+          sendJson(res, 401, { error: 'Unauthorized' });
+          return;
+        }
+
+        const summarySvc = resolveSummaryService();
+        const budgetSvc = resolveBudgetService();
+        const timezone = summarySvc.getActiveTimezone();
+        const asOfDate = formatDateInTimezone(new Date(), timezone);
+        const transactions = deps.store.getAllTransactions();
+        const config = budgetSvc.getConfig();
+        const forecast = budgetSvc.getForecast(asOfDate);
+        const categoryTargets = budgetSvc.getCategoryTargets();
+
+        sendJson(res, 200, {
+          asOfDate,
+          timezone,
+          sheetId: deps.store.getSetting(SETTING_SHEET_ID),
+          sheetTitle: deps.store.getSetting(SETTING_SHEET_TITLE),
+          unsyncedOutboxCount: deps.store.getUnsyncedCount(),
+          budget: {
+            config,
+            forecast,
+            categoryTargets,
+          },
+          transactions,
+        });
+        return;
+      }
+
+      if (url.pathname === '/api/dashboard/transactions') {
+        if (req.method !== 'POST') {
+          sendMethodNotAllowed(res, 'POST');
+          return;
+        }
+        if (!enforceRateLimit(req, res, 'dashboard')) {
+          return;
+        }
+        if (!verifyDashboardAuth(req)) {
+          sendJson(res, 401, { error: 'Unauthorized' });
+          return;
+        }
+
+        const body = await readJsonBody(req);
+        const date = typeof body.date === 'string' ? body.date.trim() : '';
+        const bankRaw = typeof body.bank === 'string' ? body.bank.trim().toLowerCase() : 'td';
+        const bank: BankCode = bankRaw === 'aba' ? 'aba' : 'td';
+        const merchant = typeof body.merchant === 'string' ? body.merchant : '';
+        const category = typeof body.category === 'string' ? body.category : undefined;
+        const originalAmount = Number(body.originalAmount);
+        const originalCurrency =
+          typeof body.originalCurrency === 'string' ? body.originalCurrency.trim().toUpperCase() : 'CAD';
+        const direction = body.direction === 'refund' ? 'refund' : 'expense';
+        const cardLabel = typeof body.cardLabel === 'string' ? body.cardLabel : undefined;
+        const notes = typeof body.notes === 'string' ? body.notes : undefined;
+
+        if (!isValidCalendarDate(date)) {
+          sendJson(res, 400, { error: 'Valid YYYY-MM-DD date is required.' });
+          return;
+        }
+        if (!Number.isFinite(originalAmount) || originalAmount <= 0) {
+          sendJson(res, 400, { error: 'originalAmount must be a positive number.' });
+          return;
+        }
+
+        const result = await deps.ingestion.addManualTransaction({
+          date,
+          bank,
+          cardLabel,
+          merchant,
+          category,
+          originalAmount,
+          originalCurrency,
+          direction,
+          notes,
+        });
+
+        sendJson(res, result.status === 'inserted' ? 201 : 200, {
+          ok: true,
+          status: result.status,
+          transaction: result.transaction,
+          ...(result.outboxError ? { outboxError: result.outboxError } : {}),
+        });
+        return;
+      }
+
+      const dashTxMatch = url.pathname.match(/^\/api\/dashboard\/transactions\/([a-f0-9]{12,64})$/i);
+      if (dashTxMatch) {
+        const fingerprint = dashTxMatch[1]!;
+        if (!enforceRateLimit(req, res, 'dashboard')) {
+          return;
+        }
+        if (!verifyDashboardAuth(req)) {
+          sendJson(res, 401, { error: 'Unauthorized' });
+          return;
+        }
+
+        if (req.method === 'PATCH') {
+          const existing = deps.store.getTransactionByFingerprint(fingerprint);
+          if (!existing) {
+            sendJson(res, 404, { error: 'Transaction not found' });
+            return;
+          }
+          const body = await readJsonBody(req);
+          const patch: {
+            date?: string;
+            merchant?: string;
+            category?: string;
+            notes?: string | null;
+            isFixedOverride?: boolean;
+            isExcluded?: boolean;
+          } = {};
+
+          if (typeof body.date === 'string') {
+            if (!isValidCalendarDate(body.date.trim())) {
+              sendJson(res, 400, { error: 'Invalid YYYY-MM-DD date.' });
+              return;
+            }
+            patch.date = body.date.trim();
+          }
+          if (typeof body.merchant === 'string') {
+            const cleaned = body.merchant.trim().slice(0, 120);
+            if (!cleaned) {
+              sendJson(res, 400, { error: 'Merchant cannot be empty.' });
+              return;
+            }
+            patch.merchant = cleaned;
+          }
+          if (typeof body.category === 'string') {
+            const cleaned = body.category.trim().slice(0, 60);
+            if (!cleaned) {
+              sendJson(res, 400, { error: 'Category cannot be empty.' });
+              return;
+            }
+            patch.category = cleaned;
+          }
+          if (body.notes === null) {
+            patch.notes = null;
+          } else if (typeof body.notes === 'string') {
+            patch.notes = body.notes.trim().slice(0, 500) || null;
+          }
+          if (typeof body.isFixedOverride === 'boolean') {
+            patch.isFixedOverride = body.isFixedOverride;
+          }
+          if (typeof body.isExcluded === 'boolean') {
+            patch.isExcluded = body.isExcluded;
+          }
+
+          if (patch.isExcluded !== undefined) {
+            deps.store.setTransactionExcluded(fingerprint, patch.isExcluded);
+          }
+          const updated = deps.store.updateTransaction(fingerprint, patch);
+          const needsSheetSync =
+            patch.isExcluded !== undefined ||
+            patch.date !== undefined ||
+            patch.merchant !== undefined ||
+            patch.category !== undefined ||
+            patch.notes !== undefined;
+          const sheetSync = needsSheetSync ? await deps.ingestion.syncAllToSheet() : null;
+
+          sendJson(res, 200, {
+            ok: true,
+            transaction: updated,
+            ...(sheetSync ? { sheetSync } : {}),
+          });
+          return;
+        }
+
+        if (req.method === 'DELETE') {
+          const deleted = deps.store.deleteTransaction(fingerprint);
+          if (!deleted) {
+            sendJson(res, 404, { error: 'Transaction not found' });
+            return;
+          }
+          const sheetSync = await deps.ingestion.syncAllToSheet();
+          sendJson(res, 200, { ok: true, deleted: true, sheetSync });
+          return;
+        }
+
+        sendMethodNotAllowed(res, 'PATCH, DELETE');
+        return;
+      }
+
+      if (url.pathname === '/api/dashboard/budget') {
+        if (req.method !== 'PUT') {
+          sendMethodNotAllowed(res, 'PUT');
+          return;
+        }
+        if (!enforceRateLimit(req, res, 'dashboard')) {
+          return;
+        }
+        if (!verifyDashboardAuth(req)) {
+          sendJson(res, 401, { error: 'Unauthorized' });
+          return;
+        }
+
+        const body = await readJsonBody(req);
+        const budgetSvc = resolveBudgetService();
+        try {
+          const config = budgetSvc.replaceConfig({
+            currency:
+              body.currency === 'CAD' || body.currency === 'USD' ? body.currency : undefined,
+            monthlyLimit:
+              body.monthlyLimit === null
+                ? null
+                : typeof body.monthlyLimit === 'number'
+                  ? body.monthlyLimit
+                  : undefined,
+            totalLimit:
+              body.totalLimit === null
+                ? null
+                : typeof body.totalLimit === 'number'
+                  ? body.totalLimit
+                  : undefined,
+            startDate:
+              body.startDate === null
+                ? null
+                : typeof body.startDate === 'string'
+                  ? body.startDate
+                  : undefined,
+            endDate:
+              body.endDate === null
+                ? null
+                : typeof body.endDate === 'string'
+                  ? body.endDate
+                  : undefined,
+            fixedBills: Array.isArray(body.fixedBills)
+              ? (body.fixedBills as Array<{ name: string; amount: number }>)
+              : undefined,
+          });
+          const categoryTargets =
+            body.categoryTargets &&
+            typeof body.categoryTargets === 'object' &&
+            !Array.isArray(body.categoryTargets)
+              ? budgetSvc.setCategoryTargets(body.categoryTargets as Record<string, number>)
+              : budgetSvc.getCategoryTargets();
+
+          sendJson(res, 200, {
+            ok: true,
+            config,
+            categoryTargets,
+            forecast: budgetSvc.getForecast(),
+          });
+        } catch (err) {
+          sendJson(res, 400, { error: err instanceof Error ? err.message : 'Invalid budget input' });
+        }
+        return;
+      }
+
+      if (url.pathname === '/api/dashboard/sync') {
+        if (req.method !== 'POST') {
+          sendMethodNotAllowed(res, 'POST');
+          return;
+        }
+        if (!enforceRateLimit(req, res, 'dashboard')) {
+          return;
+        }
+        if (!verifyDashboardAuth(req)) {
+          sendJson(res, 401, { error: 'Unauthorized' });
+          return;
+        }
+        const outbox = await deps.ingestion.flushOutbox();
+        const mirror = await deps.ingestion.syncFromSheet();
+        sendJson(res, 200, { ok: true, outbox, mirror });
         return;
       }
 

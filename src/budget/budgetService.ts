@@ -86,6 +86,14 @@ export interface BudgetForecast {
 
 const SETTING_BUDGET_CONFIG = 'budget_config_v1';
 const SETTING_BUDGET_ALERTS = 'budget_alerts_sent_v1';
+const SETTING_CATEGORY_TARGETS = 'budget_category_targets_v1';
+
+export const DEFAULT_CATEGORY_TARGETS: Record<string, number> = {
+  Groceries: 360,
+  'Food & Dining': 220,
+  Shopping: 100,
+  Entertainment: 70,
+};
 
 const RECURRING_FIXED_CATEGORIES = new Set([
   'Rent & Housing',
@@ -362,7 +370,13 @@ export function calculateBudgetForecast(params: {
   monthTransactions: Array<EnrichedTransaction | StoredTransaction>;
   tripTransactions: Array<EnrichedTransaction | StoredTransaction>;
 }): BudgetForecast {
-  const { config, asOfDate, timezone, monthTransactions, tripTransactions } = params;
+  const { config, asOfDate, timezone } = params;
+  const monthTransactions = params.monthTransactions.filter(
+    (tx) => !('isExcluded' in tx && tx.isExcluded === true),
+  );
+  const tripTransactions = params.tripTransactions.filter(
+    (tx) => !('isExcluded' in tx && tx.isExcluded === true),
+  );
   const plannedMonthlyFixed = round2(
     config.fixedBills.reduce((sum, b) => sum + Math.max(0, b.amount), 0),
   );
@@ -677,6 +691,114 @@ export class BudgetService {
   private saveConfig(config: BudgetConfig): BudgetConfig {
     this.store.setSetting(SETTING_BUDGET_CONFIG, JSON.stringify(config));
     return config;
+  }
+
+  replaceConfig(next: Partial<BudgetConfig>): BudgetConfig {
+    const current = this.getConfig();
+    const currency: BudgetCurrency =
+      next.currency === 'USD' || next.currency === 'CAD' ? next.currency : current.currency;
+
+    let monthlyLimit = current.monthlyLimit;
+    if (next.monthlyLimit === null) {
+      monthlyLimit = null;
+    } else if (typeof next.monthlyLimit === 'number') {
+      if (!Number.isFinite(next.monthlyLimit) || next.monthlyLimit <= 0 || next.monthlyLimit > 1_000_000_000) {
+        throw new Error('Monthly budget must be a positive number.');
+      }
+      monthlyLimit = round2(next.monthlyLimit);
+    }
+
+    let totalLimit = current.totalLimit;
+    if (next.totalLimit === null) {
+      totalLimit = null;
+    } else if (typeof next.totalLimit === 'number') {
+      if (!Number.isFinite(next.totalLimit) || next.totalLimit <= 0 || next.totalLimit > 1_000_000_000) {
+        throw new Error('Total budget must be a positive number.');
+      }
+      totalLimit = round2(next.totalLimit);
+    }
+
+    const startDate =
+      next.startDate === undefined
+        ? current.startDate
+        : next.startDate === null
+          ? null
+          : isValidCalendarDate(next.startDate)
+            ? next.startDate
+            : (() => {
+                throw new Error('Invalid start date. Use YYYY-MM-DD.');
+              })();
+
+    const endDate =
+      next.endDate === undefined
+        ? current.endDate
+        : next.endDate === null
+          ? null
+          : isValidCalendarDate(next.endDate)
+            ? next.endDate
+            : (() => {
+                throw new Error('Invalid end date. Use YYYY-MM-DD.');
+              })();
+
+    if (startDate && endDate && startDate > endDate) {
+      throw new Error('Start date must be on or before end date.');
+    }
+
+    let fixedBills = current.fixedBills;
+    if (Array.isArray(next.fixedBills)) {
+      const dedup = new Map<string, FixedMonthlyBill>();
+      for (const b of next.fixedBills) {
+        if (!b || typeof b.name !== 'string') continue;
+        const cleanName = b.name.trim().slice(0, 40);
+        if (!cleanName) continue;
+        if (typeof b.amount !== 'number' || !Number.isFinite(b.amount) || b.amount <= 0 || b.amount > 1_000_000_000) {
+          throw new Error(`Invalid amount for fixed bill "${cleanName}".`);
+        }
+        dedup.set(cleanName.toLowerCase(), { name: cleanName, amount: round2(b.amount) });
+      }
+      fixedBills = [...dedup.values()];
+    }
+
+    return this.saveConfig({
+      currency,
+      monthlyLimit,
+      totalLimit,
+      startDate,
+      endDate,
+      fixedBills,
+    });
+  }
+
+  getCategoryTargets(): Record<string, number> {
+    const raw = this.store.getSetting(SETTING_CATEGORY_TARGETS);
+    if (!raw) return { ...DEFAULT_CATEGORY_TARGETS };
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const clean: Record<string, number> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        const key = k.trim().slice(0, 48);
+        if (key && typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1_000_000_000) {
+          clean[key] = round2(v);
+        }
+      }
+      return Object.keys(clean).length > 0 ? clean : { ...DEFAULT_CATEGORY_TARGETS };
+    } catch {
+      return { ...DEFAULT_CATEGORY_TARGETS };
+    }
+  }
+
+  setCategoryTargets(targets: Record<string, number>): Record<string, number> {
+    const clean: Record<string, number> = {};
+    for (const [k, v] of Object.entries(targets)) {
+      const key = k.trim().slice(0, 48);
+      if (!key) continue;
+      if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 1_000_000_000) {
+        throw new Error(`Invalid target for category "${key}".`);
+      }
+      clean[key] = round2(v);
+    }
+    this.store.setSetting(SETTING_CATEGORY_TARGETS, JSON.stringify(clean));
+    return clean;
   }
 
   setCurrency(currency: BudgetCurrency): BudgetConfig {

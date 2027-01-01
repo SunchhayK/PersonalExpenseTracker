@@ -23,7 +23,7 @@ import {
   parseSyncIntervalMinutes,
   type SummaryService,
 } from '../summary/summaryService.js';
-import type { BankCode } from '../types/transaction.js';
+import type { BankCode, EnrichedTransaction, StoredTransaction } from '../types/transaction.js';
 
 const PRESET_TIMEZONES: Array<{ label: string; tz: string }> = [
   { label: 'Montreal', tz: 'America/Montreal' },
@@ -40,6 +40,7 @@ const PRESET_FIXED_BILLS = ['Rent', 'Health Insurance', 'Transport', 'SIM Card']
 export const MENU_BUTTONS = {
   TODAY: 'Today',
   BUDGET: 'Budget',
+  DASHBOARD: 'Dashboard',
   RECENT: 'Recent',
   SYNC: 'Sync',
   STATUS: 'Status',
@@ -52,9 +53,10 @@ export const MENU_BUTTONS = {
 
 export const BOT_COMMANDS = [
   { command: 'menu', description: 'Show the quick-tap button menu' },
+  { command: 'dashboard', description: 'Open the live expense & budget dashboard' },
   { command: 'today', description: 'Today spending summary in USD and CAD' },
   { command: 'budget', description: 'Monthly & total budget pacing and runway' },
-  { command: 'recent', description: 'Last 5 logged transactions' },
+  { command: 'recent', description: 'Last 5 logged transactions (Count/Ignore/Fixed)' },
   { command: 'sync', description: 'Sync connected banks and flush Sheets outbox' },
   { command: 'status', description: 'Show sheet, settings, and sync status' },
   { command: 'settings', description: 'Configure timezone, summary time, and sync interval' },
@@ -70,19 +72,76 @@ export function buildMainMenuKeyboard(): Keyboard {
     .text(MENU_BUTTONS.TODAY)
     .text(MENU_BUTTONS.BUDGET)
     .row()
+    .text(MENU_BUTTONS.DASHBOARD)
     .text(MENU_BUTTONS.RECENT)
+    .row()
     .text(MENU_BUTTONS.SYNC)
-    .row()
     .text(MENU_BUTTONS.STATUS)
+    .row()
     .text(MENU_BUTTONS.SETTINGS)
-    .row()
     .text(MENU_BUTTONS.SET_SHEET)
-    .text(MENU_BUTTONS.LINK_TD)
     .row()
+    .text(MENU_BUTTONS.LINK_TD)
     .text(MENU_BUTTONS.SHORTCUTS)
+    .row()
     .text(MENU_BUTTONS.HELP)
     .resized()
     .persistent();
+}
+
+export function formatSingleTransactionAlert(
+  tx: EnrichedTransaction | StoredTransaction,
+  options?: { queued?: boolean; budgetAlerts?: string[] },
+): string {
+  const isExcluded = 'isExcluded' in tx && tx.isExcluded === true;
+  const isFixed = 'isFixedOverride' in tx && tx.isFixedOverride === true;
+  const sign = tx.direction === 'refund' ? '-' : '';
+  const prefix = isExcluded ? '[IGNORED]' : 'Logged';
+  const queuedNote = !isExcluded && options?.queued ? ' [queued]' : '';
+  const statusLabel = isExcluded
+    ? 'Ignored (not counted in budget or Sheet)'
+    : isFixed
+      ? 'Counted (marked fixed)'
+      : 'Counted';
+
+  const lines = [
+    `${prefix} [${tx.bank.toUpperCase()}] ${tx.merchant}: ${sign}${formatCurrencyAmount(Math.abs(tx.originalAmount), tx.originalCurrency)} (${formatFiat(tx.amountUsd, 'USD')} / ${formatFiat(tx.amountCad, 'CAD')})${queuedNote}`,
+    `${tx.date} | ${tx.category} | Status: ${statusLabel}`,
+  ];
+  if (options?.budgetAlerts && options.budgetAlerts.length > 0 && !isExcluded) {
+    lines.push('', ...options.budgetAlerts);
+  }
+  return lines.join('\n');
+}
+
+export function buildTransactionAlertKeyboard(
+  transactions: Array<EnrichedTransaction | StoredTransaction>,
+): InlineKeyboard | undefined {
+  if (transactions.length === 0) return undefined;
+  const kb = new InlineKeyboard();
+  if (transactions.length === 1) {
+    const tx = transactions[0]!;
+    const fp = tx.fingerprint.slice(0, 24);
+    const isExcluded = 'isExcluded' in tx && tx.isExcluded === true;
+    const isFixed = 'isFixedOverride' in tx && tx.isFixedOverride === true;
+    kb.text(isExcluded ? 'Count again' : 'Ignore (duplicate)', `tx_excl:${fp}`);
+    kb.text(isFixed ? 'Unmark fixed' : 'Mark fixed', `tx_fix:${fp}`);
+    return kb;
+  }
+
+  transactions.slice(0, 5).forEach((tx, idx) => {
+    const fp = tx.fingerprint.slice(0, 24);
+    const isExcluded = 'isExcluded' in tx && tx.isExcluded === true;
+    const shortMerchant = tx.merchant.slice(0, 18);
+    kb.text(
+      isExcluded ? `Count #${idx + 1}: ${shortMerchant}` : `Ignore #${idx + 1}: ${shortMerchant}`,
+      `tx_excl:${fp}`,
+    );
+    if (idx < Math.min(transactions.length, 5) - 1) {
+      kb.row();
+    }
+  });
+  return kb;
 }
 
 export async function registerBotMenu(bot: Bot): Promise<void> {
@@ -486,14 +545,15 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
     const kb = new InlineKeyboard();
     recent.forEach((tx, idx) => {
       const sign = tx.direction === 'refund' ? '-' : '';
-      const syncState = tx.sheetSynced ? 'synced' : 'queued';
+      const syncState = tx.isExcluded ? 'ignored' : tx.sheetSynced ? 'synced' : 'queued';
       const fixedTag = tx.isFixedOverride ? ' [fixed]' : '';
+      const fp = tx.fingerprint.slice(0, 24);
       lines.push(
         `${idx + 1}. ${tx.date} [${tx.bank.toUpperCase()}] ${tx.merchant}: ${sign}${formatCurrencyAmount(Math.abs(tx.originalAmount), tx.originalCurrency)} (${formatFiat(tx.amountUsd, 'USD')} / ${formatFiat(tx.amountCad, 'CAD')}) [${syncState}]${fixedTag}`,
       );
-      const label = tx.isFixedOverride ? `Unmark #${idx + 1} Fixed` : `Mark #${idx + 1} Fixed`;
-      kb.text(label, `toggle_fixed:${tx.fingerprint.slice(0, 24)}`);
-      if (idx % 2 === 1 && idx < recent.length - 1) {
+      kb.text(tx.isExcluded ? `Count #${idx + 1}` : `Ignore #${idx + 1}`, `recent_excl:${fp}`);
+      kb.text(tx.isFixedOverride ? `Unfix #${idx + 1}` : `Fix #${idx + 1}`, `toggle_fixed:${fp}`);
+      if (idx < recent.length - 1) {
         kb.row();
       }
     });
@@ -532,6 +592,20 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
     pendingInput = null;
     const view = renderSettingsView();
     await ctx.reply(view.text, { reply_markup: view.reply_markup });
+  }
+
+  async function handleDashboard(ctx: Context): Promise<void> {
+    pendingInput = null;
+    const token = createSignedLinkToken(deps.apiAuthToken, 'dashboard', 86400);
+    const base = deps.publicBaseUrl.replace(/\/$/, '');
+    const dashUrl = `${base}/dashboard?token=${encodeURIComponent(token)}`;
+    await ctx.reply(
+      [
+        'Open your live Expense & Budget Dashboard (link valid for 24 hours):',
+        dashUrl,
+      ].join('\n'),
+      { reply_markup: mainMenu },
+    );
   }
 
   async function handleShortcuts(ctx: Context): Promise<void> {
@@ -579,6 +653,7 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
     const summaryTime = deps.summaryService.getDailySummaryTime().normalized;
     const syncInterval = deps.summaryService.getAutoSyncIntervalMinutes();
     const totalCount = deps.store.getTotalTransactionCount();
+    const excludedCount = deps.store.getExcludedTransactionCount();
     const unsyncedOutboxCount = deps.store.getUnsyncedCount();
     const latestSyncs = deps.store.getLatestSyncByBank();
     const nextRunLocal = formatNextSummaryLocal(deps.getScheduler()?.getNextSummaryRun(), tz);
@@ -602,7 +677,7 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
       `Timezone: ${tz}`,
       `Daily summary: ${summaryTime} (next: ${nextRunLocal ?? 'not scheduled'})`,
       `Auto-sync interval: every ${syncInterval} min`,
-      `Logged transactions: ${totalCount}`,
+      `Logged transactions: ${totalCount}${excludedCount > 0 ? ` (${excludedCount} ignored)` : ''}`,
       `Unsynced Sheets outbox: ${unsyncedOutboxCount}`,
     ];
 
@@ -625,6 +700,7 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
     await ctx.reply('Quick menu ready below.', { reply_markup: mainMenu });
   });
   bot.command('budget', handleBudget);
+  bot.command('dashboard', handleDashboard);
   bot.command('set_sheet', async (ctx) => {
     const arg = ctx.match.trim();
     if (!arg) {
@@ -818,9 +894,7 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
 
   bot.callbackQuery(/^toggle_fixed:(.{1,32})$/, async (ctx) => {
     const prefix = ctx.match[1]!;
-    const match = deps.store
-      .getRecentTransactions(50)
-      .find((tx) => tx.fingerprint.startsWith(prefix));
+    const match = deps.store.findTransactionByPrefix(prefix);
     if (!match) {
       await ctx.answerCallbackQuery({ text: 'Transaction not found', show_alert: true });
       return;
@@ -834,6 +908,104 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
     if (view) {
       await ctx.editMessageText(view.text, { reply_markup: view.reply_markup }).catch(() => {});
     }
+  });
+
+  bot.callbackQuery(/^recent_excl:(.{1,32})$/, async (ctx) => {
+    const prefix = ctx.match[1]!;
+    const match = deps.store.findTransactionByPrefix(prefix);
+    if (!match) {
+      await ctx.answerCallbackQuery({ text: 'Transaction not found', show_alert: true });
+      return;
+    }
+    const nextExcluded = !match.isExcluded;
+    deps.store.setTransactionExcluded(match.fingerprint, nextExcluded);
+    const sheetSync = await deps.ingestion.syncAllToSheet();
+    const note = sheetSync.error ? ' (Sheet sync pending)' : '';
+    await ctx.answerCallbackQuery({
+      text: `${nextExcluded ? 'Ignored duplicate' : 'Counted again'}${note}`,
+    });
+    const view = renderRecentView();
+    if (view) {
+      await ctx.editMessageText(view.text, { reply_markup: view.reply_markup }).catch(() => {});
+    }
+  });
+
+  bot.callbackQuery(/^tx_excl:(.{1,32})$/, async (ctx) => {
+    const prefix = ctx.match[1]!;
+    const match = deps.store.findTransactionByPrefix(prefix);
+    if (!match) {
+      await ctx.answerCallbackQuery({ text: 'Transaction not found', show_alert: true });
+      return;
+    }
+    const nextExcluded = !match.isExcluded;
+    deps.store.setTransactionExcluded(match.fingerprint, nextExcluded);
+    const sheetSync = await deps.ingestion.syncAllToSheet();
+    const updated = deps.store.getTransactionByFingerprint(match.fingerprint) ?? {
+      ...match,
+      isExcluded: nextExcluded,
+    };
+
+    const note = sheetSync.error ? ' (Sheet retry on /sync)' : '';
+    await ctx.answerCallbackQuery({
+      text: `${nextExcluded ? 'Ignored (not counted)' : 'Counted again'}${note}`,
+    });
+
+    // If this was a single-transaction alert, rewrite text + keyboard cleanly in place.
+    const existingRows = ctx.callbackQuery.message?.reply_markup?.inline_keyboard ?? [];
+    const isSingleAlert =
+      existingRows.length === 1 &&
+      existingRows[0]?.some((btn) => 'callback_data' in btn && btn.callback_data?.startsWith('tx_fix:'));
+
+    if (isSingleAlert) {
+      const kb = buildTransactionAlertKeyboard([updated]);
+      await ctx
+        .editMessageText(formatSingleTransactionAlert(updated), { reply_markup: kb })
+        .catch(() => {});
+    } else if (existingRows.length > 0) {
+      // Multi-transaction batch notification: update the tapped button's label in place.
+      const nextKb = new InlineKeyboard();
+      existingRows.forEach((row, rIdx) => {
+        row.forEach((btn) => {
+          if ('callback_data' in btn && btn.callback_data) {
+            if (btn.callback_data === `tx_excl:${prefix}`) {
+              const shortMerchant = updated.merchant.slice(0, 18);
+              const numMatch = btn.text.match(/#(\d+)/);
+              const tag = numMatch ? `#${numMatch[1]}: ` : '';
+              nextKb.text(
+                nextExcluded ? `Count ${tag}${shortMerchant}` : `Ignore ${tag}${shortMerchant}`,
+                btn.callback_data,
+              );
+            } else {
+              nextKb.text(btn.text, btn.callback_data);
+            }
+          }
+        });
+        if (rIdx < existingRows.length - 1) nextKb.row();
+      });
+      await ctx.editMessageReplyMarkup({ reply_markup: nextKb }).catch(() => {});
+    }
+  });
+
+  bot.callbackQuery(/^tx_fix:(.{1,32})$/, async (ctx) => {
+    const prefix = ctx.match[1]!;
+    const match = deps.store.findTransactionByPrefix(prefix);
+    if (!match) {
+      await ctx.answerCallbackQuery({ text: 'Transaction not found', show_alert: true });
+      return;
+    }
+    const nextFixed = !match.isFixedOverride;
+    deps.store.setTransactionFixedOverride(match.fingerprint, nextFixed);
+    const updated = deps.store.getTransactionByFingerprint(match.fingerprint) ?? {
+      ...match,
+      isFixedOverride: nextFixed,
+    };
+    await ctx.answerCallbackQuery({
+      text: nextFixed ? 'Marked as fixed bill' : 'Unmarked as fixed bill',
+    });
+    const kb = buildTransactionAlertKeyboard([updated]);
+    await ctx
+      .editMessageText(formatSingleTransactionAlert(updated), { reply_markup: kb })
+      .catch(() => {});
   });
 
   bot.callbackQuery(/^set_(tz|time|sync):(.+)$/, async (ctx) => {
@@ -1008,6 +1180,7 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
   // Persistent quick-tap reply keyboard buttons
   bot.hears(MENU_BUTTONS.TODAY, handleToday);
   bot.hears(MENU_BUTTONS.BUDGET, handleBudget);
+  bot.hears(MENU_BUTTONS.DASHBOARD, handleDashboard);
   bot.hears(MENU_BUTTONS.RECENT, handleRecent);
   bot.hears(MENU_BUTTONS.SYNC, handleSync);
   bot.hears(MENU_BUTTONS.STATUS, handleStatus);

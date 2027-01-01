@@ -112,6 +112,7 @@ export class TrackerStore {
         notes TEXT,
         sheet_synced INTEGER NOT NULL DEFAULT 0,
         is_fixed_override INTEGER NOT NULL DEFAULT 0,
+        is_excluded INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL
       );
 
@@ -173,6 +174,9 @@ export class TrackerStore {
     }
     if (!cols.some((col) => col.name === 'is_fixed_override')) {
       this.db.exec('ALTER TABLE transactions ADD COLUMN is_fixed_override INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!cols.some((col) => col.name === 'is_excluded')) {
+      this.db.exec('ALTER TABLE transactions ADD COLUMN is_excluded INTEGER NOT NULL DEFAULT 0;');
     }
     this.db.exec(
       'CREATE INDEX IF NOT EXISTS idx_tx_sheet_synced ON transactions(sheet_synced, created_at);',
@@ -409,7 +413,52 @@ export class TrackerStore {
       notes: row.notes ? String(row.notes) : undefined,
       sheetSynced: Boolean(row.sheet_synced),
       isFixedOverride: Boolean(row.is_fixed_override),
+      isExcluded: Boolean(row.is_excluded),
     };
+  }
+
+  getTransactionByFingerprint(fingerprint: string): StoredTransaction | null {
+    const row = this.db
+      .prepare('SELECT * FROM transactions WHERE fingerprint = ?')
+      .get(fingerprint) as Record<string, unknown> | undefined;
+    return row ? this.mapRowToTransaction(row) : null;
+  }
+
+  findTransactionByPrefix(prefix: string): StoredTransaction | null {
+    const trimmed = prefix.trim();
+    if (!trimmed) return null;
+    const exact = this.getTransactionByFingerprint(trimmed);
+    if (exact) return exact;
+    const row = this.db
+      .prepare(
+        `SELECT * FROM transactions
+         WHERE fingerprint LIKE ?
+         ORDER BY occurred_at DESC, created_at DESC
+         LIMIT 1`,
+      )
+      .get(`${trimmed}%`) as Record<string, unknown> | undefined;
+    return row ? this.mapRowToTransaction(row) : null;
+  }
+
+  getAllTransactions(): StoredTransaction[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM transactions
+         ORDER BY date DESC, occurred_at DESC, created_at DESC, rowid DESC`,
+      )
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapRowToTransaction(row));
+  }
+
+  getActiveTransactionsChronological(): StoredTransaction[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM transactions
+         WHERE is_excluded = 0
+         ORDER BY date ASC, occurred_at ASC, created_at ASC, rowid ASC`,
+      )
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapRowToTransaction(row));
   }
 
   setTransactionFixedOverride(fingerprint: string, isFixed: boolean): boolean {
@@ -417,6 +466,84 @@ export class TrackerStore {
       .prepare('UPDATE transactions SET is_fixed_override = ? WHERE fingerprint = ?')
       .run(isFixed ? 1 : 0, fingerprint);
     return Number(result.changes) === 1;
+  }
+
+  setTransactionExcluded(fingerprint: string, isExcluded: boolean): boolean {
+    const result = this.db
+      .prepare(
+        'UPDATE transactions SET is_excluded = ?, sheet_synced = 0 WHERE fingerprint = ?',
+      )
+      .run(isExcluded ? 1 : 0, fingerprint);
+    return Number(result.changes) === 1;
+  }
+
+  updateTransaction(
+    fingerprint: string,
+    patch: {
+      date?: string;
+      merchant?: string;
+      category?: string;
+      notes?: string | null;
+      isFixedOverride?: boolean;
+      isExcluded?: boolean;
+    },
+  ): StoredTransaction | null {
+    const existing = this.getTransactionByFingerprint(fingerprint);
+    if (!existing) return null;
+
+    const nextDate = patch.date ?? existing.date;
+    const nextMerchant = patch.merchant ?? existing.merchant;
+    const nextCategory = patch.category ?? existing.category;
+    const nextNotes = patch.notes === undefined ? (existing.notes ?? null) : patch.notes;
+    const nextFixed =
+      patch.isFixedOverride === undefined
+        ? existing.isFixedOverride
+          ? 1
+          : 0
+        : patch.isFixedOverride
+          ? 1
+          : 0;
+    const nextExcluded =
+      patch.isExcluded === undefined
+        ? existing.isExcluded
+          ? 1
+          : 0
+        : patch.isExcluded
+          ? 1
+          : 0;
+
+    this.db
+      .prepare(
+        `UPDATE transactions
+         SET date = ?,
+             merchant = ?,
+             category = ?,
+             notes = ?,
+             is_fixed_override = ?,
+             is_excluded = ?
+         WHERE fingerprint = ?`,
+      )
+      .run(nextDate, nextMerchant, nextCategory, nextNotes, nextFixed, nextExcluded, fingerprint);
+
+    return this.getTransactionByFingerprint(fingerprint);
+  }
+
+  deleteTransaction(fingerprint: string): boolean {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const res = this.db
+        .prepare('DELETE FROM transactions WHERE fingerprint = ?')
+        .run(fingerprint);
+      this.db
+        .prepare('DELETE FROM reconciled_fingerprints WHERE target_fingerprint = ? OR fingerprint = ?')
+        .run(fingerprint, fingerprint);
+      this.db.prepare('DELETE FROM sheet_fingerprints WHERE fingerprint = ?').run(fingerprint);
+      this.db.exec('COMMIT');
+      return Number(res.changes) > 0;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   /**
@@ -445,8 +572,8 @@ export class TrackerStore {
 
   getUnsyncedTransactions(limit?: number): StoredTransaction[] {
     const sql = limit
-      ? `SELECT * FROM transactions WHERE sheet_synced = 0 ORDER BY created_at ASC, rowid ASC LIMIT ?`
-      : `SELECT * FROM transactions WHERE sheet_synced = 0 ORDER BY created_at ASC, rowid ASC`;
+      ? `SELECT * FROM transactions WHERE sheet_synced = 0 AND is_excluded = 0 ORDER BY created_at ASC, rowid ASC LIMIT ?`
+      : `SELECT * FROM transactions WHERE sheet_synced = 0 AND is_excluded = 0 ORDER BY created_at ASC, rowid ASC`;
     const rows = (
       limit
         ? this.db.prepare(sql).all(Math.max(1, Math.floor(limit)))
@@ -457,7 +584,7 @@ export class TrackerStore {
 
   getUnsyncedCount(): number {
     const row = this.db
-      .prepare('SELECT COUNT(*) AS count FROM transactions WHERE sheet_synced = 0')
+      .prepare('SELECT COUNT(*) AS count FROM transactions WHERE sheet_synced = 0 AND is_excluded = 0')
       .get() as { count: number };
     return Number(row.count);
   }
@@ -468,7 +595,7 @@ export class TrackerStore {
     const row = this.db
       .prepare(
         `SELECT COUNT(*) AS count FROM transactions
-         WHERE sheet_synced = 0 AND fingerprint IN (${placeholders})`,
+         WHERE sheet_synced = 0 AND is_excluded = 0 AND fingerprint IN (${placeholders})`,
       )
       .get(...fingerprints) as { count: number };
     return Number(row.count);
@@ -516,7 +643,7 @@ export class TrackerStore {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const localSynced = this.db
-        .prepare('SELECT * FROM transactions WHERE sheet_synced = 1')
+        .prepare('SELECT * FROM transactions WHERE sheet_synced = 1 AND is_excluded = 0')
         .all() as Array<Record<string, unknown>>;
 
       const deleteTx = this.db.prepare(
@@ -657,7 +784,18 @@ export class TrackerStore {
   }
 
   getTotalTransactionCount(): number {
-    const row = this.db.prepare('SELECT COUNT(*) AS count FROM transactions').get() as {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS count FROM transactions WHERE is_excluded = 0')
+      .get() as {
+      count: number;
+    };
+    return Number(row.count);
+  }
+
+  getExcludedTransactionCount(): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS count FROM transactions WHERE is_excluded = 1')
+      .get() as {
       count: number;
     };
     return Number(row.count);
