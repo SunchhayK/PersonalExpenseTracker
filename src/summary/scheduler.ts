@@ -107,7 +107,7 @@ export class TrackerScheduler {
         for (const outcome of outcomes) {
           if (!outcome.ok) {
             await this.notifyUser(
-              `Auto-sync alert for ${outcome.displayName}: ${outcome.error}\nIf TD requires re-authentication, run /link_td.`,
+              `Auto-sync alert for ${outcome.displayName}: ${outcome.error}\nIf ${outcome.displayName} requires re-authentication, run /link_${outcome.bank}.`,
             );
           }
         }

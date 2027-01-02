@@ -363,7 +363,7 @@ export const DECLINED_ALERT_REGEX =
   /\b(?:was\s+declined|transaction\s+declined|payment\s+declined|card\s+declined|declined\s+at|transaction\s+failed|payment\s+failed|insufficient\s+funds|unsuccessful)\b/i;
 
 const MERCHANT_STOP_REGEX =
-  /\s+(?:with|using|on|via|by|card|ref\.?|trx|tx\s*id|balance|avail(?:able)?|ending|has\s+been|was\s+(?:credited|processed|issued|reversed)|to\s+your|your\s+(?:aba|td|visa|mastercard|debit|credit|card|account)|account\s+ending|for\s+more|approved|completed|succeeded|successful)\b|\.(?:\s|$)|[!|;]/i;
+  /\s+(?:with|using|on|via|by|card|ref\.?|trx|tx\s*id|balance|avail(?:able)?|ending|has\s+been|was\s+(?:credited|processed|issued|reversed|authorized|made)|to\s+your|your\s+(?:aba|td|bmo|rbc|visa|mastercard|debit|credit|card|account)|account\s+ending|for\s+more|approved|completed|succeeded|successful)\b|\.(?:\s|$)|[!|;]/i;
 
 const MERCHANT_PREFIX_PATTERNS = [
   /\bmerchant\s*[:-]\s*/i,
@@ -419,7 +419,7 @@ export function extractNotificationMerchant(
 
 export function extractCardLabelFromMessage(
   message: string,
-  bankPrefix: 'ABA' | 'TD',
+  bankPrefix: 'ABA' | 'TD' | 'BMO' | 'RBC',
   fallback: string,
 ): string {
   const maskMatch = message.match(

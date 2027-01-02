@@ -24,6 +24,11 @@ const envSchema = z.object({
   PLAID_SECRET: z.string().optional(),
   PLAID_ENV: z.enum(['sandbox', 'production']).default('production'),
   PLAID_COUNTRY_CODES: z.string().default('CA'),
+  PLAID_REDIRECT_URI: z
+    .string()
+    .optional()
+    .transform((v) => (v && v.trim().length > 0 ? v.trim() : undefined))
+    .pipe(z.string().url().optional()),
 });
 
 export type AppConfig = z.infer<typeof envSchema>;

@@ -1,4 +1,10 @@
-export type BankCode = 'aba' | 'td';
+export type BankCode = 'aba' | 'td' | 'bmo' | 'rbc';
+
+export const BANK_CODES: readonly BankCode[] = ['aba', 'td', 'bmo', 'rbc'] as const;
+
+export function isBankCode(value: string): value is BankCode {
+  return (BANK_CODES as readonly string[]).includes(value);
+}
 
 export type IngestionSource =
   | 'plaid_sync'

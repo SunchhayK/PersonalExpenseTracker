@@ -17,8 +17,14 @@ export interface PlaidSyncBatch {
 
 export interface TdPlaidGateway {
   isConfigured(): boolean;
-  createLinkToken(clientUserId: string): Promise<string>;
-  exchangePublicToken(publicToken: string): Promise<{
+  createLinkToken(
+    clientUserId: string,
+    options?: { accessToken?: string },
+  ): Promise<string>;
+  exchangePublicToken(
+    publicToken: string,
+    fallbackInstitutionName?: string,
+  ): Promise<{
     accessToken: string;
     itemId: string;
     institutionName: string;
@@ -29,17 +35,20 @@ export interface TdPlaidGateway {
 export class PlaidGateway implements TdPlaidGateway {
   private readonly client: PlaidApi | null;
   private readonly countryCodes: CountryCode[];
+  private readonly redirectUri?: string;
 
   constructor(options: {
     clientId?: string;
     secret?: string;
     env: 'sandbox' | 'production';
     countryCodes: string;
+    redirectUri?: string;
   }) {
     this.countryCodes = options.countryCodes
       .split(',')
       .map((code) => code.trim().toUpperCase() as CountryCode)
       .filter(Boolean);
+    this.redirectUri = options.redirectUri?.trim() || undefined;
 
     if (options.clientId && options.secret) {
       const config = new Configuration({
@@ -73,22 +82,32 @@ export class PlaidGateway implements TdPlaidGateway {
     return this.client;
   }
 
-  async createLinkToken(clientUserId: string): Promise<string> {
+  async createLinkToken(
+    clientUserId: string,
+    options?: { accessToken?: string },
+  ): Promise<string> {
     if (typeof clientUserId !== 'string' || !clientUserId.trim()) {
       throw new Error('clientUserId is required to create a Plaid link token.');
     }
     const client = this.requireClient();
+    const accessToken = options?.accessToken?.trim();
     const response = await client.linkTokenCreate({
       user: { client_user_id: clientUserId.trim() },
       client_name: 'Trip Expense Tracker',
-      products: [Products.Transactions],
+      ...(accessToken
+        ? { access_token: accessToken }
+        : { products: [Products.Transactions] }),
       country_codes: this.countryCodes.length > 0 ? this.countryCodes : [CountryCode.Ca],
       language: 'en',
+      ...(this.redirectUri ? { redirect_uri: this.redirectUri } : {}),
     });
     return response.data.link_token;
   }
 
-  async exchangePublicToken(publicToken: string): Promise<{
+  async exchangePublicToken(
+    publicToken: string,
+    fallbackInstitutionName = 'TD Canada Trust',
+  ): Promise<{
     accessToken: string;
     itemId: string;
     institutionName: string;
@@ -103,7 +122,7 @@ export class PlaidGateway implements TdPlaidGateway {
     const accessToken = exchange.data.access_token;
     const itemId = exchange.data.item_id;
 
-    let institutionName = 'TD Canada Trust';
+    let institutionName = fallbackInstitutionName;
     try {
       const itemRes = await client.itemGet({ access_token: accessToken });
       const instId = itemRes.data.item.institution_id;

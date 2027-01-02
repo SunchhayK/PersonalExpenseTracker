@@ -1,5 +1,7 @@
 import { AbaBankStrategy } from './banks/aba/abaStrategy.js';
+import { BmoBankStrategy } from './banks/bmo/bmoStrategy.js';
 import { BankStrategyFactory } from './banks/factory.js';
+import { RbcBankStrategy } from './banks/rbc/rbcStrategy.js';
 import { PlaidGateway } from './banks/td/plaidClient.js';
 import { TdBankStrategy } from './banks/td/tdStrategy.js';
 import {
@@ -53,12 +55,15 @@ async function main(): Promise<void> {
     secret: config.PLAID_SECRET,
     env: config.PLAID_ENV,
     countryCodes: config.PLAID_COUNTRY_CODES,
+    redirectUri: config.PLAID_REDIRECT_URI,
   });
 
   // Factory + Strategy registration: add future banks here without changing pipeline logic
   const factory = new BankStrategyFactory([
     new AbaBankStrategy(),
     new TdBankStrategy(store, plaid),
+    new BmoBankStrategy(store, plaid),
+    new RbcBankStrategy(store, plaid),
   ]);
 
   const fx = new FxConverter(store);
@@ -66,7 +71,19 @@ async function main(): Promise<void> {
   const summaryService = new SummaryService(store);
   const budgetService = new BudgetService(store, summaryService);
 
-  if (store.getUnsyncedCount() > 0 && ingestion.getActiveSheetId()) {
+  const activeSheetId = ingestion.getActiveSheetId();
+  if (activeSheetId) {
+    try {
+      const addedSummaryRows = await ledger.ensureSummaryBankRows(activeSheetId);
+      if (addedSummaryRows > 0) {
+        console.log(`[sheets] Added ${addedSummaryRows} missing bank row(s) to Summary tab`);
+      }
+    } catch (err) {
+      console.warn('[sheets] Failed to check Summary bank rows on startup:', err);
+    }
+  }
+
+  if (store.getUnsyncedCount() > 0 && activeSheetId) {
     const flush = await ingestion.flushOutbox();
     if (flush.flushedCount > 0) {
       console.log(`[outbox] Flushed ${flush.flushedCount} queued transaction(s) on startup`);

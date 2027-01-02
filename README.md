@@ -1,6 +1,6 @@
 # Trip Expense Tracker
 
-Personal, zero-cost, single-user expense tracker designed to run on a homeserver. It tracks spending across **ABA Bank (Cambodia)** and **TD Canada**, converts every transaction into both **USD and CAD**, logs each row into your **Google Sheet**, and sends a daily **8:00 PM Telegram summary**.
+Personal, zero-cost, single-user expense tracker designed to run on a homeserver. It tracks spending across **ABA Bank (Cambodia)** and **Canadian banks (TD, BMO, RBC)**, converts every transaction into both **USD and CAD**, logs each row into your **Google Sheet**, and sends a daily **8:00 PM Telegram summary**.
 
 ## Architecture
 
@@ -11,9 +11,15 @@ BankStrategyFactory
 ├── AbaBankStrategy  (bankCode: "aba")
 │   ├── fetchRaw(): PDF statement, CSV statement, or push webhook
 │   └── parseToUniform(): parseAbaToUniform() -> UniformTransaction[]
-└── TdBankStrategy   (bankCode: "td")
-    ├── fetchRaw(): Plaid Free Trial /transactions/sync, CSV, PDF, or Apple Pay / TD My Spend webhook
-    └── parseToUniform(): parseTdToUniform() -> UniformTransaction[]
+├── TdBankStrategy   (bankCode: "td")
+│   ├── fetchRaw(): Plaid Free Trial /transactions/sync, CSV, PDF, or Apple Pay / TD MySpend webhook
+│   └── parseToUniform(): parseTdToUniform() -> UniformTransaction[]
+├── BmoBankStrategy  (bankCode: "bmo")
+│   ├── fetchRaw(): Plaid Free Trial /transactions/sync, BMO CSV/PDF, or Apple Pay / BMO Alerts webhook
+│   └── parseToUniform(): parseBmoToUniform() -> UniformTransaction[]
+└── RbcBankStrategy  (bankCode: "rbc")
+    ├── fetchRaw(): Plaid Free Trial /transactions/sync, RBC CSV/PDF, or Apple Pay / RBC Mobile webhook
+    └── parseToUniform(): parseRbcToUniform() -> UniformTransaction[]
 ```
 
 Every strategy feeds the same pipeline in `src/pipeline/ingestionService.ts`:
@@ -29,10 +35,10 @@ Adding another bank later requires creating one new `BankStrategy` class and reg
 ## Zero-cost bank connections
 
 - **ABA Bank (Cambodia):** ABA has no consumer banking API and no aggregator support. Drop an exported ABA PDF or CSV statement directly into Telegram for 100% complete logging, and optionally forward ABA Mobile push notifications to `POST /api/webhooks/aba` for instant alerts. Later statement drops reconcile against earlier phone alerts without creating duplicates.
-- **TD Canada:**
-  - **Automated API sync (free):** Plaid's Trial plan for US and Canada is free with up to 10 live bank connections and no expiration countdown. Add `PLAID_CLIENT_ID` and `PLAID_SECRET` to `.env`, run `/link_td` in Telegram, and open the one-time signed link on your homeserver. The scheduler polls `/transactions/sync` automatically and runs a fresh pull right before the 8:00 PM summary.
-  - **Instant Apple Pay taps (free, iPhone):** Add an iOS Shortcuts Transaction automation that sends a `POST` to `/api/webhooks/td` on every Apple Pay tap.
-  - **Statement fallback (free):** Drop a TD EasyWeb CSV or PDF statement directly into Telegram.
+- **TD, BMO, and RBC (Canada):**
+  - **Automated API sync (free):** Plaid's Trial plan for US and Canada is free with up to 10 live bank connections and no expiration countdown. Add `PLAID_CLIENT_ID` and `PLAID_SECRET` to `.env`, run `/link_td`, `/link_bmo`, or `/link_rbc` in Telegram, and open the one-time signed link on your homeserver. The scheduler polls `/transactions/sync` automatically and runs a fresh pull right before the 8:00 PM summary.
+  - **Instant Apple Pay taps (free, iPhone):** Add an iOS Shortcuts Transaction automation that sends a `POST` to `/api/webhooks/td`, `/api/webhooks/bmo`, or `/api/webhooks/rbc` on every Apple Pay tap.
+  - **Statement fallback (free):** Drop a TD EasyWeb, BMO Online Banking, or RBC Online Banking CSV or PDF statement directly into Telegram.
 
 ## Setup on your homeserver
 
@@ -90,8 +96,10 @@ The bot verifies access, creates the `Transactions` and `Summary` tabs, and star
 - `/summary_time <HH:MM>` — Set any custom 24-hour daily summary time (e.g. `/summary_time 20:00`).
 - `/sync_interval <minutes>` — Set background sync frequency in minutes (5 to 1440).
 - `/link_td` — Generate a 10-minute signed link to connect TD Canada via Plaid.
+- `/link_bmo` — Generate a 10-minute signed link to connect BMO via Plaid.
+- `/link_rbc` — Generate a 10-minute signed link to connect RBC via Plaid.
 - `/status` — View active sheet, settings, next summary run, outbox count, and bank sync status.
-- **Drop a PDF or CSV file** — Optional fallback: auto-detects ABA vs TD (or add caption `aba` / `td`), parses, converts to USD + CAD, deduplicates, and logs to Google Sheets.
+- **Drop a PDF or CSV file** — Optional fallback: auto-detects ABA, TD, BMO, or RBC (or add caption `aba`, `td`, `bmo`, or `rbc`), parses, converts to USD + CAD, deduplicates, and logs to Google Sheets.
 
 ## Automated iOS 27 Shortcuts setup (zero chat drops)
 

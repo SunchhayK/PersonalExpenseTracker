@@ -264,7 +264,7 @@ export class SummaryService {
 
     if (summary.transactionCount === 0) {
       lines.push('No expenses logged for this date.');
-      lines.push('Drop an ABA PDF or TD CSV statement here if any card spend is missing.');
+      lines.push('Drop an ABA PDF or TD/BMO/RBC CSV statement here if any card spend is missing.');
       return lines.join('\n');
     }
 

@@ -4,6 +4,7 @@ import {
   extractSignedLinkTokenInfo,
   verifyApiToken,
   verifySignedLinkToken,
+  type SignedLinkTokenInfo,
 } from '../auth/guard.js';
 import type { BankStrategyFactory } from '../banks/factory.js';
 import type { TdPlaidGateway } from '../banks/td/plaidClient.js';
@@ -24,7 +25,7 @@ import {
   isValidCalendarDate,
   SummaryService,
 } from '../summary/summaryService.js';
-import type { BankCode, EnrichedTransaction } from '../types/transaction.js';
+import { isBankCode, type BankCode, type EnrichedTransaction } from '../types/transaction.js';
 import { DASHBOARD_PAGE_CSP, renderDashboardHtml } from './dashboardPage.js';
 import { renderShortcutsSetupHtml, SHORTCUTS_PAGE_CSP } from './shortcutsPage.js';
 
@@ -172,19 +173,61 @@ function sendMethodNotAllowed(res: ServerResponse, allowedMethod: string): void 
   sendJson(res, 405, { error: 'Method not allowed' }, { Allow: allowedMethod });
 }
 
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function safeJsonForScript(value: string): string {
   return JSON.stringify(value).replace(/</g, '\\u003c');
 }
 
-function renderPlaidLinkHtml(linkToken: string, authToken: string): string {
+function resolvePlaidLinkToken(
+  token: string | null | undefined,
+  secret: string,
+  factory: BankStrategyFactory,
+): { bank: BankCode; displayName: string; tokenInfo: SignedLinkTokenInfo } | null {
+  for (const strategy of factory.listAll()) {
+    if (!strategy.supportsScheduledPull) continue;
+    const tokenInfo = extractSignedLinkTokenInfo(
+      token,
+      secret,
+      `plaid-link-${strategy.bankCode}`,
+    );
+    if (tokenInfo) {
+      return {
+        bank: strategy.bankCode,
+        displayName: strategy.displayName,
+        tokenInfo,
+      };
+    }
+  }
+  return null;
+}
+
+function renderPlaidLinkHtml(
+  linkToken: string,
+  authToken: string,
+  bankDisplayName = 'TD Canada Trust',
+  isUpdateMode = false,
+): string {
   const safeLinkToken = safeJsonForScript(linkToken);
   const safeAuthToken = safeJsonForScript(authToken);
+  const safeBankName = escapeHtml(bankDisplayName);
+  const actionLabel = isUpdateMode ? `Reconnect ${safeBankName}` : `Connect ${safeBankName}`;
+  const introText = isUpdateMode
+    ? `This one-time update link re-authenticates your existing ${safeBankName} connection without using a new Plaid Trial slot.`
+    : `This one-time link connects your ${safeBankName} account to your personal homeserver expense tracker.`;
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Link TD Canada Account</title>
+  <title>Link ${safeBankName} Account</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; max-width: 480px; margin: 48px auto; padding: 0 20px; color: #111; }
     button { background: #008a00; color: #fff; border: 0; padding: 12px 20px; font-size: 16px; border-radius: 6px; cursor: pointer; }
@@ -193,35 +236,108 @@ function renderPlaidLinkHtml(linkToken: string, authToken: string): string {
   <script src="https://cdn.plaid.com/link/v2/stable/link-initialize.js"></script>
 </head>
 <body>
-  <h2>Connect TD Canada via Plaid</h2>
-  <p>This one-time link connects your TD Canada card to your personal homeserver expense tracker.</p>
-  <button id="link-btn">Connect TD Canada</button>
+  <h2>${actionLabel} via Plaid</h2>
+  <p>${introText}</p>
+  <button id="link-btn">${actionLabel}</button>
   <p id="status"></p>
   <script>
     const statusEl = document.getElementById('status');
+    const linkToken = ${safeLinkToken};
+    const authToken = ${safeAuthToken};
+    const isUpdateMode = ${isUpdateMode ? 'true' : 'false'};
+    const bankName = ${safeJsonForScript(bankDisplayName)};
+    async function finishExchange(publicToken) {
+      statusEl.textContent = isUpdateMode ? 'Verifying re-authenticated connection...' : 'Saving connection...';
+      const payload = isUpdateMode
+        ? { updateMode: true, token: authToken }
+        : { publicToken: publicToken, token: authToken };
+      const res = await fetch('/api/plaid/exchange', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      if (res.ok) {
+        statusEl.textContent = (isUpdateMode ? 'Reconnected to ' : 'Connected to ') + data.institutionName + '. You can close this tab and return to Telegram.';
+      } else {
+        statusEl.textContent = 'Error: ' + (data.error || 'Failed to save connection');
+      }
+    }
     const handler = Plaid.create({
-      token: ${safeLinkToken},
-      onSuccess: async function(public_token) {
-        statusEl.textContent = 'Saving connection...';
-        const res = await fetch('/api/plaid/exchange', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ publicToken: public_token, token: ${safeAuthToken} })
-        });
-        const data = await res.json();
-        if (res.ok) {
-          statusEl.textContent = 'Connected to ' + data.institutionName + '. You can close this tab and return to Telegram.';
-        } else {
-          statusEl.textContent = 'Error: ' + (data.error || 'Failed to save connection');
-        }
-      },
+      token: linkToken,
+      onSuccess: finishExchange,
       onExit: function(err) {
         if (err) {
           statusEl.textContent = 'Plaid Link exited: ' + (err.display_message || err.error_message || 'Cancelled');
         }
       }
     });
-    document.getElementById('link-btn').addEventListener('click', () => handler.open());
+    document.getElementById('link-btn').addEventListener('click', () => {
+      try {
+        sessionStorage.setItem('plaid_oauth_ctx', JSON.stringify({ linkToken, authToken, isUpdateMode, bankName }));
+      } catch {}
+      handler.open();
+    });
+  </script>
+</body>
+</html>`;
+}
+
+function renderPlaidOAuthReturnHtml(): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Completing Plaid OAuth</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; max-width: 480px; margin: 48px auto; padding: 0 20px; color: #111; }
+    #status { margin-top: 16px; font-size: 14px; color: #333; }
+  </style>
+  <script src="https://cdn.plaid.com/link/v2/stable/link-initialize.js"></script>
+</head>
+<body>
+  <h2>Completing Bank Authorization</h2>
+  <p id="status">Resuming Plaid Link...</p>
+  <script>
+    const statusEl = document.getElementById('status');
+    let saved = null;
+    try {
+      const raw = sessionStorage.getItem('plaid_oauth_ctx');
+      if (raw) saved = JSON.parse(raw);
+    } catch {}
+    if (!saved || !saved.linkToken || !saved.authToken) {
+      statusEl.textContent = 'Missing Plaid OAuth session. Please reopen your link from Telegram in the same browser tab.';
+    } else {
+      const handler = Plaid.create({
+        token: saved.linkToken,
+        receivedRedirectUri: window.location.href,
+        onSuccess: async function(public_token) {
+          statusEl.textContent = saved.isUpdateMode ? 'Verifying re-authenticated connection...' : 'Saving connection...';
+          const payload = saved.isUpdateMode
+            ? { updateMode: true, token: saved.authToken }
+            : { publicToken: public_token, token: saved.authToken };
+          const res = await fetch('/api/plaid/exchange', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          });
+          const data = await res.json();
+          try { sessionStorage.removeItem('plaid_oauth_ctx'); } catch {}
+          if (res.ok) {
+            statusEl.textContent = (saved.isUpdateMode ? 'Reconnected to ' : 'Connected to ') + data.institutionName + '. You can close this tab and return to Telegram.';
+          } else {
+            statusEl.textContent = 'Error: ' + (data.error || 'Failed to save connection');
+          }
+        },
+        onExit: function(err) {
+          if (err) {
+            statusEl.textContent = 'Plaid Link exited: ' + (err.display_message || err.error_message || 'Cancelled');
+          }
+        }
+      });
+      handler.open();
+    }
   </script>
 </body>
 </html>`;
@@ -638,7 +754,7 @@ export function createAppHttpServer(deps: HttpServerDeps): http.Server {
         const body = await readJsonBody(req);
         const date = typeof body.date === 'string' ? body.date.trim() : '';
         const bankRaw = typeof body.bank === 'string' ? body.bank.trim().toLowerCase() : 'td';
-        const bank: BankCode = bankRaw === 'aba' ? 'aba' : 'td';
+        const bank: BankCode = isBankCode(bankRaw) ? bankRaw : 'td';
         const merchant = typeof body.merchant === 'string' ? body.merchant : '';
         const category = typeof body.category === 'string' ? body.category : undefined;
         const originalAmount = Number(body.originalAmount);
@@ -891,7 +1007,7 @@ export function createAppHttpServer(deps: HttpServerDeps): http.Server {
         return;
       }
 
-      // One-time signed browser page to link TD Canada via Plaid Free Trial
+      // One-time signed browser page to link a Plaid-enabled bank (TD, BMO, RBC)
       if (url.pathname === '/plaid/link') {
         if (req.method !== 'GET') {
           sendMethodNotAllowed(res, 'GET');
@@ -901,15 +1017,44 @@ export function createAppHttpServer(deps: HttpServerDeps): http.Server {
           return;
         }
         const token = url.searchParams.get('token');
-        if (!verifySignedLinkToken(token, deps.apiAuthToken, 'plaid-link-td')) {
+        const resolved = resolvePlaidLinkToken(token, deps.apiAuthToken, deps.factory);
+        if (!resolved) {
           sendJson(res, 401, {
-            error: 'Invalid or expired link token. Run /link_td in Telegram for a fresh link.',
+            error:
+              'Invalid or expired link token. Run /link_td, /link_bmo, or /link_rbc in Telegram for a fresh link.',
           });
           return;
         }
 
-        const linkToken = await deps.plaid.createLinkToken(String(deps.allowedTelegramUserId));
-        const html = renderPlaidLinkHtml(linkToken, token!);
+        const existingConnection = deps.store.getPlaidConnection(resolved.bank);
+        const isUpdateMode = existingConnection !== null;
+        const linkToken = await deps.plaid.createLinkToken(
+          String(deps.allowedTelegramUserId),
+          isUpdateMode ? { accessToken: existingConnection.accessToken } : undefined,
+        );
+        const html = renderPlaidLinkHtml(linkToken, token!, resolved.displayName, isUpdateMode);
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+          'Content-Security-Policy': PLAID_LINK_CSP,
+          'Referrer-Policy': 'no-referrer',
+        });
+        res.end(html);
+        return;
+      }
+
+      // OAuth return page for Plaid institutions (allowlist <PUBLIC_BASE_URL>/plaid/oauth in Plaid Dashboard)
+      if (url.pathname === '/plaid/oauth') {
+        if (req.method !== 'GET') {
+          sendMethodNotAllowed(res, 'GET');
+          return;
+        }
+        if (!enforceRateLimit(req, res, 'plaid')) {
+          return;
+        }
+        const html = renderPlaidOAuthReturnHtml();
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store',
@@ -933,50 +1078,67 @@ export function createAppHttpServer(deps: HttpServerDeps): http.Server {
         const body = await readJsonBody(req);
         const token = typeof body.token === 'string' ? body.token : null;
         const publicToken = typeof body.publicToken === 'string' ? body.publicToken.trim() : null;
+        const isUpdateMode = body.updateMode === true;
 
-        const tokenInfo = extractSignedLinkTokenInfo(token, deps.apiAuthToken, 'plaid-link-td');
-        if (!tokenInfo) {
+        const resolved = resolvePlaidLinkToken(token, deps.apiAuthToken, deps.factory);
+        if (!resolved) {
           sendJson(res, 401, { error: 'Invalid or expired link token' });
           return;
         }
-        if (!publicToken) {
+        if (!isUpdateMode && !publicToken) {
           sendJson(res, 400, { error: 'publicToken is required' });
           return;
         }
-        if (!deps.store.consumeLinkNonce(tokenInfo.nonce, tokenInfo.expiresAt)) {
+        if (!deps.store.consumeLinkNonce(resolved.tokenInfo.nonce, resolved.tokenInfo.expiresAt)) {
           sendJson(res, 401, { error: 'Link token has already been used' });
           return;
         }
 
-        const exchanged = await deps.plaid.exchangePublicToken(publicToken);
-        deps.store.savePlaidConnection({
-          bank: 'td',
-          itemId: exchanged.itemId,
-          accessToken: exchanged.accessToken,
-          cursor: null,
-          institutionName: exchanged.institutionName,
-          updatedAt: new Date().toISOString(),
-        });
+        let institutionName = resolved.displayName;
+        if (isUpdateMode) {
+          const existing = deps.store.getPlaidConnection(resolved.bank);
+          if (!existing) {
+            sendJson(res, 400, { error: 'No existing Plaid connection found to update' });
+            return;
+          }
+          institutionName = existing.institutionName;
+        } else {
+          const exchanged = await deps.plaid.exchangePublicToken(publicToken!, resolved.displayName);
+          institutionName = exchanged.institutionName;
+          deps.store.savePlaidConnection({
+            bank: resolved.bank,
+            itemId: exchanged.itemId,
+            accessToken: exchanged.accessToken,
+            cursor: null,
+            institutionName: exchanged.institutionName,
+            updatedAt: new Date().toISOString(),
+          });
+        }
 
         let syncedNote = '';
         if (deps.ingestion.getActiveSheetId()) {
           try {
-            const syncRes = await deps.ingestion.ingestWithStrategy('td', { kind: 'pull' });
-            syncedNote = ` Initial sync logged ${syncRes.insertedCount} transaction(s).`;
+            const syncRes = await deps.ingestion.ingestWithStrategy(resolved.bank, { kind: 'pull' });
+            syncedNote = isUpdateMode
+              ? ` Sync logged ${syncRes.insertedCount} transaction(s).`
+              : ` Initial sync logged ${syncRes.insertedCount} transaction(s).`;
           } catch {
-            syncedNote = ' Initial sync will retry shortly.';
+            syncedNote = isUpdateMode
+              ? ' Sync will retry shortly.'
+              : ' Initial sync will retry shortly.';
           }
         }
 
         if (deps.notifyUser) {
+          const verb = isUpdateMode ? 'Re-authenticated' : 'Linked';
           await deps
-            .notifyUser(`Linked ${exchanged.institutionName} via Plaid.${syncedNote}`)
+            .notifyUser(`${verb} ${institutionName} via Plaid.${syncedNote}`)
             .catch(() => {});
         }
 
         sendJson(res, 200, {
           ok: true,
-          institutionName: exchanged.institutionName,
+          institutionName,
         });
         return;
       }

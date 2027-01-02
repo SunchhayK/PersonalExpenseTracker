@@ -51,6 +51,7 @@ export interface SheetTransactionRow {
 export interface ExpenseLedger {
   readonly serviceAccountEmail: string | null;
   initializeSheet(spreadsheetId: string): Promise<SheetInitResult>;
+  ensureSummaryBankRows?(spreadsheetId: string): Promise<number>;
   appendTransactions(
     spreadsheetId: string,
     transactions: EnrichedTransaction[],
@@ -247,10 +248,22 @@ export class GoogleSheetsLedger implements ExpenseLedger {
               `=SUMIF(${TRANSACTIONS_SHEET_NAME}!C2:C,"TD",${TRANSACTIONS_SHEET_NAME}!I2:I)`,
               `=SUMIF(${TRANSACTIONS_SHEET_NAME}!C2:C,"TD",${TRANSACTIONS_SHEET_NAME}!J2:J)`,
             ],
+            [
+              'BMO Spend',
+              `=SUMIF(${TRANSACTIONS_SHEET_NAME}!C2:C,"BMO",${TRANSACTIONS_SHEET_NAME}!I2:I)`,
+              `=SUMIF(${TRANSACTIONS_SHEET_NAME}!C2:C,"BMO",${TRANSACTIONS_SHEET_NAME}!J2:J)`,
+            ],
+            [
+              'RBC Spend',
+              `=SUMIF(${TRANSACTIONS_SHEET_NAME}!C2:C,"RBC",${TRANSACTIONS_SHEET_NAME}!I2:I)`,
+              `=SUMIF(${TRANSACTIONS_SHEET_NAME}!C2:C,"RBC",${TRANSACTIONS_SHEET_NAME}!J2:J)`,
+            ],
             ['Total Transactions', `=COUNTA(${TRANSACTIONS_SHEET_NAME}!O2:O)`, ''],
           ],
         },
       });
+    } else {
+      await this.ensureSummaryBankRows(spreadsheetId);
     }
 
     // Read existing fingerprints so re-attaching a populated sheet never double-logs
@@ -268,6 +281,50 @@ export class GoogleSheetsLedger implements ExpenseLedger {
       url: `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`,
       existingFingerprints,
     };
+  }
+
+  /**
+   * Appends missing bank spend rows (BMO Spend, RBC Spend) to an already-initialized Summary tab
+   * without overwriting or shifting any existing rows.
+   */
+  async ensureSummaryBankRows(spreadsheetId: string): Promise<number> {
+    const existingRes = await this.sheets.spreadsheets.values.get({
+      spreadsheetId,
+      range: `${SUMMARY_SHEET_NAME}!A1:A30`,
+    });
+    const labels = new Set(
+      (existingRes.data.values ?? [])
+        .map((row) => String(row[0] ?? '').trim().toLowerCase())
+        .filter(Boolean),
+    );
+    if (labels.size === 0) return 0;
+
+    const bankRows: Array<[string, string, string]> = [
+      [
+        'BMO Spend',
+        `=SUMIF(${TRANSACTIONS_SHEET_NAME}!C2:C,"BMO",${TRANSACTIONS_SHEET_NAME}!I2:I)`,
+        `=SUMIF(${TRANSACTIONS_SHEET_NAME}!C2:C,"BMO",${TRANSACTIONS_SHEET_NAME}!J2:J)`,
+      ],
+      [
+        'RBC Spend',
+        `=SUMIF(${TRANSACTIONS_SHEET_NAME}!C2:C,"RBC",${TRANSACTIONS_SHEET_NAME}!I2:I)`,
+        `=SUMIF(${TRANSACTIONS_SHEET_NAME}!C2:C,"RBC",${TRANSACTIONS_SHEET_NAME}!J2:J)`,
+      ],
+    ];
+
+    const missing = bankRows.filter(([label]) => !labels.has(label.toLowerCase()));
+    if (missing.length === 0) return 0;
+
+    await this.sheets.spreadsheets.values.append({
+      spreadsheetId,
+      range: `${SUMMARY_SHEET_NAME}!A:C`,
+      valueInputOption: 'USER_ENTERED',
+      insertDataOption: 'INSERT_ROWS',
+      requestBody: {
+        values: missing,
+      },
+    });
+    return missing.length;
   }
 
   async appendTransactions(

@@ -47,6 +47,8 @@ export const MENU_BUTTONS = {
   SETTINGS: 'Settings',
   SET_SHEET: 'Set Sheet',
   LINK_TD: 'Link TD',
+  LINK_BMO: 'Link BMO',
+  LINK_RBC: 'Link RBC',
   SHORTCUTS: 'Shortcuts',
   HELP: 'Help',
 } as const;
@@ -62,6 +64,8 @@ export const BOT_COMMANDS = [
   { command: 'settings', description: 'Configure timezone, summary time, and sync interval' },
   { command: 'set_sheet', description: 'Connect a Google Sheet by link' },
   { command: 'link_td', description: 'Connect TD Canada via free Plaid link' },
+  { command: 'link_bmo', description: 'Connect BMO via free Plaid link' },
+  { command: 'link_rbc', description: 'Connect RBC via free Plaid link' },
   { command: 'shortcuts', description: 'Private iPhone Shortcuts setup page' },
   { command: 'summary', description: 'Spending summary for YYYY-MM-DD' },
   { command: 'help', description: 'Setup guide and command list' },
@@ -82,8 +86,10 @@ export function buildMainMenuKeyboard(): Keyboard {
     .text(MENU_BUTTONS.SET_SHEET)
     .row()
     .text(MENU_BUTTONS.LINK_TD)
-    .text(MENU_BUTTONS.SHORTCUTS)
+    .text(MENU_BUTTONS.LINK_BMO)
+    .text(MENU_BUTTONS.LINK_RBC)
     .row()
+    .text(MENU_BUTTONS.SHORTCUTS)
     .text(MENU_BUTTONS.HELP)
     .resized()
     .persistent();
@@ -385,7 +391,7 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
       '2. Tap Set Sheet and paste your Google Sheet link.',
       '3. Tap Budget to set your monthly budget, total budget, dates, and fixed bills.',
       '4. Tap Settings to adjust timezone or summary time anytime.',
-      '5. Tap Link TD when your TD Canada card is ready.',
+      '5. Tap Link TD, Link BMO, or Link RBC when your Canadian bank cards are ready.',
       '',
       sheetId
         ? `Active sheet: https://docs.google.com/spreadsheets/d/${sheetId}/edit`
@@ -427,7 +433,7 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
                 `Queued outbox flushed: ${outboxFlush.flushedCount} (${outboxFlush.remainingCount} remaining)`,
               ]
             : []),
-          'Ready to log ABA and TD expenses.',
+          'Ready to log ABA, TD, BMO, and RBC expenses.',
         ].join('\n'),
         { reply_markup: mainMenu },
       );
@@ -494,7 +500,7 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
         '',
         'Bank connections:',
         '- ABA Bank: automatic via iOS 27 Notification Shortcut webhook.',
-        '- TD Canada: tap Link TD to connect via Plaid Free Trial.',
+        '- Canadian banks (TD, BMO, RBC): run /link_td, /link_bmo, or /link_rbc to connect via Plaid Free Trial.',
       );
       await ctx.reply(lines.join('\n'), { reply_markup: mainMenu });
       return;
@@ -622,8 +628,15 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
     );
   }
 
-  async function handleLinkTd(ctx: Context): Promise<void> {
+  async function handleLinkPlaidBank(ctx: Context, bank: 'td' | 'bmo' | 'rbc'): Promise<void> {
     pendingInput = null;
+    if (!deps.factory.has(bank)) {
+      await ctx.reply(`Bank strategy "${bank}" is not enabled on this server.`, {
+        reply_markup: mainMenu,
+      });
+      return;
+    }
+    const strategy = deps.factory.get(bank);
     if (!deps.plaid.isConfigured()) {
       await ctx.reply(
         [
@@ -635,11 +648,13 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
       return;
     }
 
-    const token = createSignedLinkToken(deps.apiAuthToken, 'plaid-link-td', 600);
+    const token = createSignedLinkToken(deps.apiAuthToken, `plaid-link-${bank}`, 600);
     const base = deps.publicBaseUrl.replace(/\/$/, '');
     const linkUrl = `${base}/plaid/link?token=${encodeURIComponent(token)}`;
     await ctx.reply(
-      ['Open this private link within 10 minutes to connect TD Canada:', linkUrl].join('\n'),
+      [`Open this private link within 10 minutes to connect ${strategy.displayName}:`, linkUrl].join(
+        '\n',
+      ),
       { reply_markup: mainMenu },
     );
   }
@@ -713,7 +728,9 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
   bot.command('recent', handleRecent);
   bot.command('today', handleToday);
   bot.command('settings', handleSettings);
-  bot.command('link_td', handleLinkTd);
+  bot.command('link_td', (ctx) => handleLinkPlaidBank(ctx, 'td'));
+  bot.command('link_bmo', (ctx) => handleLinkPlaidBank(ctx, 'bmo'));
+  bot.command('link_rbc', (ctx) => handleLinkPlaidBank(ctx, 'rbc'));
   bot.command('shortcuts', handleShortcuts);
   bot.command('status', handleStatus);
 
@@ -1185,7 +1202,9 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
   bot.hears(MENU_BUTTONS.SYNC, handleSync);
   bot.hears(MENU_BUTTONS.STATUS, handleStatus);
   bot.hears(MENU_BUTTONS.SETTINGS, handleSettings);
-  bot.hears(MENU_BUTTONS.LINK_TD, handleLinkTd);
+  bot.hears(MENU_BUTTONS.LINK_TD, (ctx) => handleLinkPlaidBank(ctx, 'td'));
+  bot.hears(MENU_BUTTONS.LINK_BMO, (ctx) => handleLinkPlaidBank(ctx, 'bmo'));
+  bot.hears(MENU_BUTTONS.LINK_RBC, (ctx) => handleLinkPlaidBank(ctx, 'rbc'));
   bot.hears(MENU_BUTTONS.SHORTCUTS, handleShortcuts);
   bot.hears(MENU_BUTTONS.SET_SHEET, handlePromptSheet);
   bot.hears(MENU_BUTTONS.HELP, handleHelp);
@@ -1289,8 +1308,7 @@ export function createTelegramBot(deps: TelegramBotDeps): Bot {
     const doc = ctx.message.document;
     const filename = doc.file_name ?? 'statement.pdf';
     const caption = (ctx.message.caption ?? '').trim().toLowerCase();
-    const bankHint: BankCode | undefined =
-      caption === 'aba' || caption === 'td' ? caption : undefined;
+    const bankHint: BankCode | undefined = deps.factory.has(caption) ? caption : undefined;
 
     await ctx.reply(`Parsing ${filename}...`, { reply_markup: mainMenu });
     try {

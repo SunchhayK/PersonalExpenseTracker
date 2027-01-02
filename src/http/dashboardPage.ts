@@ -910,6 +910,8 @@ export function renderDashboardHtml(options: {
             <option value="all">All cards</option>
             <option value="aba">ABA Bank</option>
             <option value="td">TD Canada</option>
+            <option value="bmo">BMO</option>
+            <option value="rbc">RBC</option>
           </select>
           <select id="filter-category" class="select" aria-label="Filter by category">
             <option value="all">All categories</option>
@@ -1023,6 +1025,8 @@ export function renderDashboardHtml(options: {
             <label for="m-bank">Card</label>
             <select id="m-bank" class="select">
               <option value="td">TD Canada</option>
+              <option value="bmo">BMO</option>
+              <option value="rbc">RBC</option>
               <option value="aba">ABA Bank</option>
             </select>
           </div>

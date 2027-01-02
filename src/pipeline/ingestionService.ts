@@ -7,13 +7,21 @@ import type { BankFetchInput } from '../banks/strategy.js';
 import type { TrackerStore } from '../db/store.js';
 import type { FxConverter } from '../fx/converter.js';
 import type { ExpenseLedger } from '../sheets/googleSheets.js';
-import type {
-  BankCode,
-  EnrichedTransaction,
-  IngestionSummary,
-  OutboxFlushResult,
-  UniformTransaction,
+import {
+  isBankCode,
+  type BankCode,
+  type EnrichedTransaction,
+  type IngestionSummary,
+  type OutboxFlushResult,
+  type UniformTransaction,
 } from '../types/transaction.js';
+
+const DEFAULT_CARD_LABEL_BY_BANK: Record<BankCode, string> = {
+  aba: 'ABA Visa',
+  td: 'TD Visa',
+  bmo: 'BMO Mastercard',
+  rbc: 'RBC Visa',
+};
 
 export const SETTING_SHEET_ID = 'google_sheet_id';
 export const SETTING_SHEET_TITLE = 'google_sheet_title';
@@ -186,10 +194,10 @@ export class IngestionService {
 
     const currency = input.originalCurrency.trim().toUpperCase();
     const direction = input.direction === 'refund' ? 'refund' : 'expense';
-    const bank: BankCode = input.bank === 'td' ? 'td' : 'aba';
+    const bank: BankCode = isBankCode(input.bank) ? input.bank : 'aba';
     const cardLabel = sanitizeCardLabel(
       input.cardLabel,
-      bank === 'td' ? 'TD Visa' : 'ABA Visa',
+      DEFAULT_CARD_LABEL_BY_BANK[bank],
     );
     const category =
       sanitizeOptionalString(input.category, 60) ?? categorizeMerchant(merchant);
@@ -308,8 +316,12 @@ export class IngestionService {
       : this.factory.detectForDocument(options.filename, previewText);
 
     if (!strategy) {
+      const supported = this.factory
+        .listCodes()
+        .map((code) => `"${code}"`)
+        .join(', ');
       throw new Error(
-        'Could not auto-detect whether this statement is from ABA or TD. Resend it with caption "aba" or "td".',
+        `Could not auto-detect which bank this statement is from. Resend it with caption ${supported}.`,
       );
     }
 

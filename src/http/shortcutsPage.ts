@@ -19,11 +19,15 @@ export function renderShortcutsSetupHtml(publicBaseUrl: string): string {
   const base = publicBaseUrl.replace(/\/+$/, '');
   const abaUrl = `${base}/api/webhooks/aba`;
   const tdUrl = `${base}/api/webhooks/td`;
+  const bmoUrl = `${base}/api/webhooks/bmo`;
+  const rbcUrl = `${base}/api/webhooks/rbc`;
   const batchUrl = `${base}/api/webhooks/batch`;
 
   const safeBase = escapeHtml(base);
   const safeAbaUrl = escapeHtml(abaUrl);
   const safeTdUrl = escapeHtml(tdUrl);
+  const safeBmoUrl = escapeHtml(bmoUrl);
+  const safeRbcUrl = escapeHtml(rbcUrl);
   const safeBatchUrl = escapeHtml(batchUrl);
 
   return `<!doctype html>
@@ -293,19 +297,33 @@ export function renderShortcutsSetupHtml(publicBaseUrl: string): string {
 
     <section class="card">
       <div class="card-head">
-        <h2>3. TD Canada Automation</h2>
+        <h2>3. Canadian Banks (TD, BMO, RBC)</h2>
         <span class="pill green">Wallet or Notification</span>
       </div>
       <ol class="steps">
-        <li>For instant Apple Pay taps: <strong>Automation</strong> -&gt; <strong>Wallet</strong> -&gt; pick your TD card -&gt; <strong>Run Immediately</strong>.</li>
-        <li>Or for online charges: <strong>Notification</strong> -&gt; <strong>App: TD MySpend</strong> -&gt; <strong>Run Immediately</strong>.</li>
+        <li>For instant Apple Pay taps: <strong>Automation</strong> -&gt; <strong>Wallet</strong> -&gt; pick your TD, BMO, or RBC card -&gt; <strong>Run Immediately</strong>.</li>
+        <li>Or for online charges: <strong>Notification</strong> -&gt; <strong>App: TD MySpend, BMO, or RBC Mobile</strong> -&gt; <strong>Run Immediately</strong>.</li>
         <li>Add <strong>Get Contents of URL</strong> (<strong>POST</strong>, <strong>JSON</strong>) with the same <strong>Authorization</strong> header.</li>
       </ol>
       <div class="field">
-        <span class="label">Webhook URL</span>
+        <span class="label">TD Webhook URL</span>
         <div class="copy-row">
           <div class="mono-box">${safeTdUrl}</div>
           <button class="btn" type="button" data-copy="${safeTdUrl}">Copy</button>
+        </div>
+      </div>
+      <div class="field">
+        <span class="label">BMO Webhook URL</span>
+        <div class="copy-row">
+          <div class="mono-box">${safeBmoUrl}</div>
+          <button class="btn" type="button" data-copy="${safeBmoUrl}">Copy</button>
+        </div>
+      </div>
+      <div class="field">
+        <span class="label">RBC Webhook URL</span>
+        <div class="copy-row">
+          <div class="mono-box">${safeRbcUrl}</div>
+          <button class="btn" type="button" data-copy="${safeRbcUrl}">Copy</button>
         </div>
       </div>
       <div class="field">
@@ -315,7 +333,7 @@ export function renderShortcutsSetupHtml(publicBaseUrl: string): string {
           <div class="kv-item"><code>amount</code><span class="kv-val">Shortcut Input -&gt; Amount</span><button class="btn secondary" type="button" data-copy="amount">Key</button></div>
           <div class="kv-item"><code>currency</code><span class="kv-val">CAD</span><button class="btn secondary" type="button" data-copy="CAD">Copy</button></div>
           <div class="kv-item"><code>merchant</code><span class="kv-val">Shortcut Input -&gt; Merchant</span><button class="btn secondary" type="button" data-copy="merchant">Key</button></div>
-          <div class="kv-item"><code>card</code><span class="kv-val">TD Visa</span><button class="btn secondary" type="button" data-copy="TD Visa">Copy</button></div>
+          <div class="kv-item"><code>card</code><span class="kv-val">TD Visa / BMO Mastercard / RBC Visa</span><button class="btn secondary" type="button" data-copy="TD Visa">Copy</button></div>
         </div>
       </div>
     </section>
